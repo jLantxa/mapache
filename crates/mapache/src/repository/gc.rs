@@ -19,7 +19,7 @@ use crate::{
     },
     fs::tree::Tree,
     repository::{
-        loader::{self, RepackItem, RepackPayload},
+        loader,
         packer::Packer,
         repo::{REPO_DROPPED_EXTENSION, REPO_ECC_EXTENSION, REPO_TMP_EXTENSION, Repository},
         snapshot::SnapshotStream,
@@ -781,23 +781,16 @@ impl Plan {
 
         // `repack` re-encodes with current settings by contract; `clean` reuses
         // the already-verified encoded payload to skip zstd + encryption again.
-        let payload = if self.reencode {
-            RepackPayload::Decoded
-        } else {
-            RepackPayload::Encoded
-        };
+        let reencode = self.reencode;
+        let secure_storage = self.repo.secure_storage();
 
         let loader = loader::BlobLoader::new(self.repo.clone());
 
         let repack_result = loader
-            .load_referenced_from_packs_streaming(
-                pack_ids,
-                repack_blob_packs,
-                segment_window,
-                payload,
-            )
+            .load_referenced_from_packs_streaming(pack_ids, repack_blob_packs, segment_window)
             .map(|item| {
                 let repo = self.repo.clone();
+                let secure_storage = secure_storage.clone();
                 let r = r.clone();
                 let pos = pos.clone();
                 let shutdown_signal = self.shutdown_signal.clone();
@@ -818,36 +811,35 @@ impl Plan {
                         .await
                         .ok_or(MapacheError::Interrupted)?;
                     tokio::task::spawn_blocking(move || {
-                        let result = match item? {
-                            RepackItem::Decoded {
-                                seq,
-                                id,
-                                blob_type,
-                                data,
-                            } => repo.encode_and_save_blob_with_hint_ordered(
-                                blob_type,
-                                WriteContents::Owned(data),
-                                SaveID::WithID(id),
+                        let item = item?;
+                        // Decode in the blocking worker rather than in the
+                        // loader stream, so zstd/AES work runs in parallel with
+                        // re-encoding. Decoding also verifies the content ID
+                        // before the payload is written again.
+                        let decoded =
+                            secure_storage.decode_blob(&item.encoded_data, item.compressed)?;
+                        if item.blob_type != BlobType::Zero {
+                            item.id.verify_content(&decoded)?;
+                        }
+
+                        let result = if reencode {
+                            repo.encode_and_save_blob_with_hint_ordered(
+                                item.blob_type,
+                                WriteContents::Owned(decoded),
+                                SaveID::WithID(item.id),
                                 CompressionHint::Auto,
-                                seq,
-                            ),
-                            RepackItem::Encoded {
-                                seq,
-                                id,
-                                blob_type,
-                                encoded_data,
-                                raw_length,
-                                compressed,
-                            } => repo
-                                .save_encoded_blob(
-                                    id,
-                                    blob_type,
-                                    encoded_data,
-                                    raw_length,
-                                    compressed,
-                                    Some(seq),
-                                )
-                                .map(|_| id),
+                                item.seq,
+                            )
+                        } else {
+                            repo.save_encoded_blob(
+                                item.id,
+                                item.blob_type,
+                                item.encoded_data,
+                                item.raw_length,
+                                item.compressed,
+                                Some(item.seq),
+                            )
+                            .map(|_| item.id)
                         };
                         let current = pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         r.update_task(GcTaskKind::RepackingBlobs, current);

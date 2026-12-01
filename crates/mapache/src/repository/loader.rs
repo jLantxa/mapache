@@ -11,40 +11,23 @@ use crate::{
         index::BlobLocator,
         packer::{PackedBlobDescriptor, Packer},
         repo::Repository,
-        storage::SecureStorage,
     },
     utils::collections::IdMap,
 };
 
-/// Which representation of a blob the streaming repack loader should yield.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepackPayload {
-    /// Return the decoded (plaintext) blob. Used by `repack`, whose contract is
-    /// to re-encode everything with the current settings.
-    Decoded,
-    /// Return the encoded bytes already stored in the pack, after decoding
-    /// them only to verify the content ID. Used by `clean` to avoid paying for
-    /// compression and encryption twice.
-    Encoded,
-}
-
-/// One blob yielded by the streaming repack loader.
+/// One referenced blob yielded by the streaming repack loader.
+///
+/// The loader yields the encoded blob bytes copied from a pack segment.
+/// Decoding, verification and re-encoding are left to the consumer so they can
+/// run together in its parallel blocking workers.
 #[derive(Debug)]
-pub enum RepackItem {
-    Decoded {
-        seq: u64,
-        id: ID,
-        blob_type: BlobType,
-        data: Vec<u8>,
-    },
-    Encoded {
-        seq: u64,
-        id: ID,
-        blob_type: BlobType,
-        encoded_data: Vec<u8>,
-        raw_length: u64,
-        compressed: bool,
-    },
+pub struct RepackItem {
+    pub seq: u64,
+    pub id: ID,
+    pub blob_type: BlobType,
+    pub encoded_data: Vec<u8>,
+    pub raw_length: u64,
+    pub compressed: bool,
 }
 
 /// A segment of a pack file to be downloaded.
@@ -332,19 +315,18 @@ impl BlobLoader {
 
     /// Streams referenced blobs from pack footers, holding descriptors for only
     /// a bounded number of packs at a time. Pack data is read in merged segments
-    /// and decoded lazily as the consumer pulls it.
+    /// and yielded as encoded blob slices, leaving decode/re-encode work to the
+    /// consumer's parallel blocking workers.
     pub fn load_referenced_from_packs_streaming(
         &self,
         pack_ids: Vec<ID>,
         repack_blob_packs: Arc<parking_lot::Mutex<IdMap<ID, ID>>>,
         window: usize,
-        payload: RepackPayload,
     ) -> impl Stream<Item = Result<RepackItem>> + 'static {
         let window = window.max(1);
         let repo = self.repo.clone();
         let backend = repo.backend();
         let footer_secure_storage = repo.secure_storage();
-        let decode_secure_storage = footer_secure_storage.clone();
         let segment_stream = stream::iter(pack_ids)
             .map(move |pack_id| {
                 let repo = repo.clone();
@@ -416,56 +398,20 @@ impl BlobLoader {
             .try_buffered(window)
             .map_ok(move |(segment, data)| {
                 let min_offset = segment.min_offset;
-                let secure_storage = decode_secure_storage.clone();
                 let blobs = segment.blobs;
-                let last_blob_index = segment.blob_range.end;
                 let next_seq = next_seq.clone();
-                let mut data = Some(data);
                 stream::iter(segment.blob_range).map(move |blob_index| {
                     let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let result = match data.as_deref() {
-                        Some(segment_data) => match payload {
-                            RepackPayload::Decoded => decode_packed_blob_from_segment(
-                                secure_storage.clone(),
-                                min_offset,
-                                segment_data,
-                                &blobs[blob_index],
-                            )
-                            .map(|(id, blob_type, data)| RepackItem::Decoded {
-                                seq,
-                                id,
-                                blob_type,
-                                data,
-                            }),
-                            RepackPayload::Encoded => {
-                                let blob = &blobs[blob_index];
-                                let range = packed_blob_range(min_offset, segment_data, blob)?;
-                                // Decode only to verify the content ID; the
-                                // plaintext is deliberately dropped here.
-                                let (id, blob_type, _) = decode_packed_blob_from_segment(
-                                    secure_storage.clone(),
-                                    min_offset,
-                                    segment_data,
-                                    blob,
-                                )?;
-                                Ok(RepackItem::Encoded {
-                                    seq,
-                                    id,
-                                    blob_type,
-                                    encoded_data: segment_data[range].to_vec(),
-                                    raw_length: blob.raw_length as u64,
-                                    compressed: blob.compressed,
-                                })
-                            }
-                        },
-                        None => Err(MapacheError::Internal(
-                            "pack segment data was released before its final blob".into(),
-                        )),
-                    };
-                    if blob_index + 1 == last_blob_index {
-                        data = None;
-                    }
-                    result
+                    let blob = &blobs[blob_index];
+                    let range = packed_blob_range(min_offset, &data, blob)?;
+                    Ok(RepackItem {
+                        seq,
+                        id: blob.id,
+                        blob_type: blob.blob_type,
+                        encoded_data: data[range].to_vec(),
+                        raw_length: blob.raw_length as u64,
+                        compressed: blob.compressed,
+                    })
                 })
             })
             .try_flatten()
@@ -577,19 +523,4 @@ fn packed_blob_range(
         )));
     }
     Ok(start..end)
-}
-
-fn decode_packed_blob_from_segment(
-    secure_storage: Arc<SecureStorage>,
-    segment_min_offset: u64,
-    data: &[u8],
-    blob: &PackedBlobDescriptor,
-) -> Result<(ID, BlobType, Vec<u8>)> {
-    let range = packed_blob_range(segment_min_offset, data, blob)?;
-    let blob_data = secure_storage.decode_blob(&data[range], blob.compressed)?;
-    if blob.blob_type != BlobType::Zero {
-        blob.id.verify_content(&blob_data)?;
-    }
-
-    Ok((blob.id, blob.blob_type, blob_data))
 }

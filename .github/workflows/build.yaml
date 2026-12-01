@@ -3,6 +3,9 @@ name: build
 # Plan-B release build on GitHub-hosted runners. The canonical release build
 # uses the pinned Docker image via tools/docker/build.py.
 #
+# Runs nightly on main and on manual dispatch. A nightly run is skipped when
+# main still points at the commit of the last successful scheduled build.
+#
 # The ref (branch or tag) to build is selected when dispatching the workflow
 # (the GitHub UI's "Use workflow from" selector, or `gh workflow run --ref`).
 # The run uses this file from that ref and checks out the same ref. There is
@@ -12,13 +15,54 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: Create a GitHub Release
+        description: Create a GitHub Release (requires all targets)
         required: false
         default: false
         type: boolean
+      # GitHub has no multi-select input, so each target is its own checkbox.
+      # All default to checked: a plain dispatch builds everything.
+      linux_amd64:
+        description: linux-amd64 (x86_64-unknown-linux-musl)
+        required: false
+        default: true
+        type: boolean
+      linux_arm64:
+        description: linux-arm64 (aarch64-unknown-linux-musl)
+        required: false
+        default: true
+        type: boolean
+      linux_armv7:
+        description: linux-armv7 (armv7-unknown-linux-musleabihf)
+        required: false
+        default: true
+        type: boolean
+      android_arm64:
+        description: android-arm64 (aarch64-linux-android)
+        required: false
+        default: true
+        type: boolean
+      windows_amd64:
+        description: windows-amd64 (x86_64-pc-windows-msvc)
+        required: false
+        default: true
+        type: boolean
+      darwin_arm64:
+        description: darwin-arm64 (aarch64-apple-darwin)
+        required: false
+        default: true
+        type: boolean
+      darwin_amd64:
+        description: darwin-amd64 (x86_64-apple-darwin)
+        required: false
+        default: true
+        type: boolean
+  schedule:
+    # Nightly on the default branch. GitHub cron uses UTC.
+    - cron: '17 2 * * *'
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,6 +82,207 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ── Prepare ────────────────────────────────────────
+  #
+  # Selects the build matrix and decides whether the nightly run is needed.
+  # The matrix lives here instead of under `strategy` because it has to be
+  # filtered from the `targets` input before the job is expanded.
+
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.prepare.outputs.matrix }}
+      should_build: ${{ steps.prepare.outputs.should_build }}
+    steps:
+      - name: Prepare build matrix
+        id: prepare
+        env:
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          TARGET_LINUX_AMD64: ${{ inputs.linux_amd64 }}
+          TARGET_LINUX_ARM64: ${{ inputs.linux_arm64 }}
+          TARGET_LINUX_ARMV7: ${{ inputs.linux_armv7 }}
+          TARGET_ANDROID_ARM64: ${{ inputs.android_arm64 }}
+          TARGET_WINDOWS_AMD64: ${{ inputs.windows_amd64 }}
+          TARGET_DARWIN_ARM64: ${{ inputs.darwin_arm64 }}
+          TARGET_DARWIN_AMD64: ${{ inputs.darwin_amd64 }}
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_SHA: ${{ github.sha }}
+          BUILD_MATRIX: |
+            [
+              {"name":"linux-amd64","os":"ubuntu-latest","triple":"x86_64-unknown-linux-musl","rustflags":"-C target-feature=+crt-static","feat_args":"","tool":"zigbuild","exe":""},
+              {"name":"linux-arm64","os":"ubuntu-latest","triple":"aarch64-unknown-linux-musl","rustflags":"-C target-feature=+crt-static","feat_args":"","tool":"zigbuild","exe":""},
+              {"name":"linux-armv7","os":"ubuntu-latest","triple":"armv7-unknown-linux-musleabihf","rustflags":"-C target-feature=+crt-static","feat_args":"","tool":"zigbuild","exe":""},
+              {"name":"android-arm64","os":"ubuntu-latest","triple":"aarch64-linux-android","rustflags":"","feat_args":"--no-default-features","tool":"build","exe":""},
+              {"name":"windows-amd64","os":"ubuntu-latest","triple":"x86_64-pc-windows-msvc","rustflags":"-C target-feature=+crt-static","feat_args":"","tool":"xwin","exe":".exe"},
+              {"name":"darwin-arm64","os":"macos-latest","triple":"aarch64-apple-darwin","rustflags":"","feat_args":"","tool":"build","exe":""},
+              {"name":"darwin-amd64","os":"macos-latest","triple":"x86_64-apple-darwin","rustflags":"","feat_args":"","tool":"build","exe":""}
+            ]
+        run: |
+          set -euo pipefail
+
+          # Collect the checked targets. Scheduled runs receive no inputs, so
+          # they always build everything.
+          requested=""
+          add_target() {
+            if [ "$2" = "true" ]; then
+              requested="${requested:+$requested,}$1"
+            fi
+          }
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            add_target linux-amd64      "${TARGET_LINUX_AMD64:-false}"
+            add_target linux-arm64      "${TARGET_LINUX_ARM64:-false}"
+            add_target linux-armv7      "${TARGET_LINUX_ARMV7:-false}"
+            add_target android-arm64    "${TARGET_ANDROID_ARM64:-false}"
+            add_target windows-amd64    "${TARGET_WINDOWS_AMD64:-false}"
+            add_target darwin-arm64     "${TARGET_DARWIN_ARM64:-false}"
+            add_target darwin-amd64     "${TARGET_DARWIN_AMD64:-false}"
+            if [ -z "$requested" ]; then
+              echo "::error::No targets selected."
+              exit 1
+            fi
+            echo "Selected: $requested"
+          else
+            requested=all
+          fi
+
+          should_build=true
+
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              should_build=false
+              echo "Scheduled builds only run on main; skipping ${GITHUB_REF}."
+            else
+              # A transient API error must not silently cancel the nightly, so
+              # fall back to building when the lookup fails.
+              previous_sha=$(gh api \
+                "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yaml/runs?branch=main&event=schedule&status=success&per_page=1" \
+                --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null) || previous_sha=""
+              if [ "$previous_sha" = "$CURRENT_SHA" ]; then
+                should_build=false
+                echo "No new commits on main since the last successful scheduled build ($CURRENT_SHA)."
+              fi
+            fi
+          fi
+
+          if [ -z "$requested" ] || [ "$requested" = "all" ]; then
+            matrix=$(printf '%s' "$BUILD_MATRIX" | jq -c .)
+          else
+            matrix=$(printf '%s' "$BUILD_MATRIX" | jq -c --arg req "$requested" '
+              ($req | split(",") | map(select(length > 0))) as $wanted
+              | ([.[] | .name, .triple]) as $known
+              | ($wanted - $known) as $unknown
+              | if ($wanted | length) == 0 then
+                  error("no target names given")
+                elif ($unknown | length) > 0 then
+                  error("unknown target(s): \($unknown | join(", "))")
+                else
+                  [ .[] | select((.name as $n | $wanted | index($n)) or (.triple as $t | $wanted | index($t))) ]
+                end
+            ')
+          fi
+
+          # A release must contain every target, otherwise its assets and
+          # checksums would be incomplete. Compare counts so that listing all
+          # targets explicitly works as well as the "all" shorthand.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${CREATE_RELEASE:-false}" = "true" ]; then
+            total=$(printf '%s' "$BUILD_MATRIX" | jq 'length')
+            selected=$(printf '%s' "$matrix" | jq 'length')
+            if [ "$selected" -ne "$total" ]; then
+              echo "::error::Releases require all ${total} targets, but ${selected} were selected."
+              exit 1
+            fi
+          fi
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+
+          if [ "$should_build" = "true" ]; then
+            echo "Building: $(printf '%s' "$matrix" | jq -r 'map(.name) | join(", ")')"
+          fi
+
+  # ── Checks ─────────────────────────────────────────
+  #
+  # Repeats the fmt/clippy/test checks from the push/PR workflows and adds
+  # cargo-deny, but only when main has new commits. Keep the commands in sync
+  # with main.yaml and test.yaml.
+  #
+  # The build waits for fmt/clippy/test, so a broken revision does not burn
+  # runner minutes on seven targets. cargo-deny is independent: it validates
+  # the dependency graph rather than this revision's code.
+
+  fmt:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: swatinem/rust-cache@v2
+      - name: Check format
+        run: cargo fmt --check
+
+  clippy:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Set up FUSE (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v fusermount >/dev/null && ! command -v fusermount3 >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq fuse3
+          fi
+          if [ ! -e /dev/fuse ]; then
+            sudo mknod /dev/fuse c 10 229
+            sudo chmod 666 /dev/fuse
+          fi
+      - name: Test
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            cargo test --locked --verbose --no-default-features
+          else
+            cargo test --locked --verbose
+          fi
+
+  deny:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command-arguments: --hide-inclusion-graph
+
   # ── Build ──────────────────────────────────────────
   #
   # Every target is built through tools/docker/build-target.sh, the same entry
@@ -51,6 +296,8 @@ jobs:
 
   build:
     name: build ${{ matrix.name }}
+    needs: [prepare, fmt, clippy, test]
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
@@ -58,56 +305,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-amd64
-            os: ubuntu-latest
-            triple: x86_64-unknown-linux-musl
-            rustflags: "-C target-feature=+crt-static"
-            feat_args: ""
-            tool: zigbuild
-            exe: ""
-          - name: linux-arm64
-            os: ubuntu-latest
-            triple: aarch64-unknown-linux-musl
-            rustflags: "-C target-feature=+crt-static"
-            feat_args: ""
-            tool: zigbuild
-            exe: ""
-          - name: linux-armv7
-            os: ubuntu-latest
-            triple: armv7-unknown-linux-musleabihf
-            rustflags: "-C target-feature=+crt-static"
-            feat_args: ""
-            tool: zigbuild
-            exe: ""
-          - name: android-arm64
-            os: ubuntu-latest
-            triple: aarch64-linux-android
-            rustflags: ""
-            feat_args: "--no-default-features"
-            tool: build
-            exe: ""
-          - name: windows-amd64
-            os: ubuntu-latest
-            triple: x86_64-pc-windows-msvc
-            rustflags: "-C target-feature=+crt-static"
-            feat_args: ""
-            tool: xwin
-            exe: ".exe"
-          - name: darwin-arm64
-            os: macos-latest
-            triple: aarch64-apple-darwin
-            rustflags: ""
-            feat_args: ""
-            tool: build
-            exe: ""
-          - name: darwin-amd64
-            os: macos-latest
-            triple: x86_64-apple-darwin
-            rustflags: ""
-            feat_args: ""
-            tool: build
-            exe: ""
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -202,6 +400,7 @@ jobs:
           name: mapache-${{ matrix.name }}
           path: target/${{ matrix.triple }}/release/mapache${{ matrix.exe }}
           if-no-files-found: error
+          retention-days: 7
 
   # ── Package ────────────────────────────────────────
   #
@@ -276,9 +475,10 @@ jobs:
         with:
           name: mapache-packaged
           path: dist/*
+          retention-days: 7
 
       - name: Create draft release
-        if: ${{ inputs.create_release }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
         uses: softprops/action-gh-release@v3
         with:
           draft: true

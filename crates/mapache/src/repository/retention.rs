@@ -1,6 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
     hash::Hash,
+    num::NonZeroUsize,
     path::PathBuf,
     str::FromStr,
 };
@@ -24,6 +26,66 @@ use crate::{
     },
 };
 
+/// A positive retention count, or "all".
+///
+/// Keeping the two cases distinct avoids the `usize::MAX` sentinel that used to
+/// leak into formatting and could be mistaken for a real count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionCount {
+    All,
+    Limited(NonZeroUsize),
+}
+
+impl RetentionCount {
+    /// `Some(Limited)` for a positive count, `None` for zero.
+    pub const fn new(n: usize) -> Option<Self> {
+        match NonZeroUsize::new(n) {
+            Some(n) => Some(Self::Limited(n)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for RetentionCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Limited(n) => n.fmt(f),
+        }
+    }
+}
+
+impl FromStr for RetentionCount {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("all") {
+            return Ok(Self::All);
+        }
+
+        match s.parse::<isize>() {
+            Ok(n) => usize::try_from(n)
+                .ok()
+                .and_then(NonZeroUsize::new)
+                .map(Self::Limited)
+                .ok_or_else(|| "retention number must be greater than 0".to_string()),
+            Err(_) => Err(format!("'{s}' is not a valid number")),
+        }
+    }
+}
+
+impl Serialize for RetentionCount {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::Limited(n) => serializer.serialize_u64(n.get() as u64),
+        }
+    }
+}
+
 // Snapshot retention rules.
 // The rules are applied as a union. Snapshots are kept as long as there is at least
 // one rule that applies. For example, KeepLast(4) will keep the last 4 snapshots
@@ -32,19 +94,19 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetentionRule {
     /// Keep the last N snapshots.
-    KeepLast(usize),
+    KeepLast(RetentionCount),
     /// Keep snapshots within a specified duration from the present.
     KeepWithin(Duration),
     /// Keep N yearly snapshots.
-    KeepYearly(usize),
+    KeepYearly(RetentionCount),
     /// Keep N monthly snapshots.
-    KeepMonthly(usize),
+    KeepMonthly(RetentionCount),
     /// Keep N weekly snapshots.
-    KeepWeekly(usize),
+    KeepWeekly(RetentionCount),
     /// Keep N daily snapshots.
-    KeepDaily(usize),
+    KeepDaily(RetentionCount),
     /// Keep N hourly snapshots.
-    KeepHourly(usize),
+    KeepHourly(RetentionCount),
     /// Keep snapshots with tag
     KeepTags(BTreeSet<String>),
 }
@@ -66,22 +128,13 @@ impl RetentionRule {
 
     /// Rule name including its parameter, used to describe the active policy.
     pub fn label(&self) -> String {
-        // `usize::MAX` is the parsed form of `--keep-* all`.
-        fn count(n: usize) -> String {
-            if n == usize::MAX {
-                "all".to_string()
-            } else {
-                n.to_string()
-            }
-        }
-
         let param = match self {
             RetentionRule::KeepLast(n)
             | RetentionRule::KeepYearly(n)
             | RetentionRule::KeepMonthly(n)
             | RetentionRule::KeepWeekly(n)
             | RetentionRule::KeepDaily(n)
-            | RetentionRule::KeepHourly(n) => count(*n),
+            | RetentionRule::KeepHourly(n) => n.to_string(),
             RetentionRule::KeepWithin(d) => utils::pretty_print_duration_signed(*d, 2),
             RetentionRule::KeepTags(tags) => tags
                 .iter()
@@ -100,13 +153,13 @@ impl RetentionRule {
 /// both build the rule list through one implementation and agree on ordering.
 #[derive(Debug, Default, Clone)]
 pub struct RetentionOptions {
-    pub keep_last: Option<usize>,
+    pub keep_last: Option<RetentionCount>,
     pub keep_within: Option<Duration>,
-    pub keep_yearly: Option<usize>,
-    pub keep_monthly: Option<usize>,
-    pub keep_weekly: Option<usize>,
-    pub keep_daily: Option<usize>,
-    pub keep_hourly: Option<usize>,
+    pub keep_yearly: Option<RetentionCount>,
+    pub keep_monthly: Option<RetentionCount>,
+    pub keep_weekly: Option<RetentionCount>,
+    pub keep_daily: Option<RetentionCount>,
+    pub keep_hourly: Option<RetentionCount>,
     /// `Some(empty)` is kept as a (no-op) rule, matching `--keep-tags ''`; a
     /// front end with no tag rule at all passes `None`.
     pub keep_tags: Option<BTreeSet<String>>,
@@ -166,7 +219,7 @@ pub enum KeepReason {
 pub fn apply_retention_rules(
     snapshots_sorted: &[&SnapshotEntry],
     rules: &[RetentionRule],
-    keep_min: Option<usize>,
+    keep_min: Option<RetentionCount>,
     now: DateTime,
 ) -> IdSet<ID> {
     apply_retention_rules_with_reasons(snapshots_sorted, rules, keep_min, now)
@@ -178,7 +231,7 @@ pub fn apply_retention_rules(
 pub fn apply_retention_rules_with_reasons(
     snapshots_sorted: &[&SnapshotEntry],
     rules: &[RetentionRule],
-    keep_min: Option<usize>,
+    keep_min: Option<RetentionCount>,
     now: DateTime,
 ) -> IdMap<ID, Vec<KeepReason>> {
     let mut snapshots_to_keep: IdMap<ID, Vec<KeepReason>> = IdMap::default();
@@ -188,25 +241,23 @@ pub fn apply_retention_rules_with_reasons(
     let now_date = now.date();
     let timezone = now.time_zone().clone();
 
-    // The "all" retention value (`--keep-yearly all` etc.) is parsed as `usize::MAX`.
-    // For a period rule it means "keep the latest snapshot of every period present",
-    // which `keep_latest_per_period` produces when the cutoff is far enough in the
-    // past to include every snapshot. Jiff's earliest timestamp is used as that
-    // extreme minimum cutoff.
+    // For a period rule "all" means "keep the latest snapshot of every period
+    // present", which `keep_latest_per_period` produces when the cutoff is far
+    // enough in the past to include every snapshot. Jiff's earliest timestamp is
+    // used as that extreme minimum cutoff.
     let all_cutoff: DateTime = Timestamp::MIN.to_zoned_datetime(timezone.clone());
 
-    // Returns `all_cutoff` for the "all" sentinel, otherwise calls
-    // `compute_cutoff()` and falls back to `now` on `None`, as before.
+    // Returns `all_cutoff` for "all", otherwise calls `compute_cutoff()` with
+    // the positive limit and falls back to `now` on `None`.
     fn period_cutoff(
-        n: usize,
+        count: RetentionCount,
         all_cutoff: DateTime,
         now: DateTime,
-        compute_cutoff: impl FnOnce() -> Option<DateTime>,
+        compute_cutoff: impl FnOnce(usize) -> Option<DateTime>,
     ) -> DateTime {
-        if n == usize::MAX {
-            all_cutoff
-        } else {
-            compute_cutoff().unwrap_or(now)
+        match count {
+            RetentionCount::All => all_cutoff,
+            RetentionCount::Limited(n) => compute_cutoff(n.get()).unwrap_or(now),
         }
     }
 
@@ -243,19 +294,21 @@ pub fn apply_retention_rules_with_reasons(
     // Rules are applied sequentially, and the results are unioned.
     for (rule_index, rule) in rules.iter().enumerate() {
         let ids_to_keep = match rule {
-            RetentionRule::KeepLast(n) => {
-                // Keep the N most recent snapshots, leveraging the reverse iterator on the sorted list.
-                snapshots_sorted
+            RetentionRule::KeepLast(count) => match count {
+                // Keep the N most recent snapshots, leveraging the reverse
+                // iterator on the sorted list.
+                RetentionCount::Limited(n) => snapshots_sorted
                     .iter()
                     .rev()
-                    .take(*n)
+                    .take(n.get())
                     .map(|e| e.id)
-                    .collect()
-            }
+                    .collect(),
+                RetentionCount::All => snapshots_sorted.iter().map(|e| e.id).collect(),
+            },
             RetentionRule::KeepWithin(duration) => {
                 // Keep all snapshots newer than the cutoff time (using the exact `now`).
                 // A duration large enough to overflow the timestamp range means
-                // "keep everything", matching the `usize::MAX` period sentinel.
+                // "keep everything", like the `all` count.
                 let cutoff_time = now.checked_sub(*duration).ok();
                 snapshots_sorted
                     .iter()
@@ -269,8 +322,8 @@ pub fn apply_retention_rules_with_reasons(
             }
             RetentionRule::KeepYearly(n) => {
                 // Cutoff is Jan 1st of the year (N-1) years ago at local midnight.
-                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), || {
-                    let years_back = i64::try_from(n.checked_sub(1)?).ok()?;
+                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), |n| {
+                    let years_back = periods_back(n)?;
                     let target_date = now_date
                         .first_of_year()
                         .checked_sub(Span::new().years(years_back))
@@ -282,8 +335,8 @@ pub fn apply_retention_rules_with_reasons(
             }
             RetentionRule::KeepMonthly(n) => {
                 // Cutoff is the 1st of the month N months ago at local midnight.
-                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), || {
-                    let months_back = periods_back(*n)?;
+                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), |n| {
+                    let months_back = periods_back(n)?;
                     let target_date = now_date
                         .first_of_month()
                         .checked_sub(Span::new().months(months_back))
@@ -299,8 +352,8 @@ pub fn apply_retention_rules_with_reasons(
             }
             RetentionRule::KeepWeekly(n) => {
                 // Cutoff is the Monday 00:00 of the week N weeks ago (ISO 8601 start of week).
-                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), || {
-                    let weeks_back = periods_back(*n)?;
+                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), |n| {
+                    let weeks_back = periods_back(n)?;
                     let target_monday_date = now_date
                         .iso_week_date()
                         .first_of_week()
@@ -324,8 +377,8 @@ pub fn apply_retention_rules_with_reasons(
             }
             RetentionRule::KeepDaily(n) => {
                 // Calculate midnight of the current day for the anchor.
-                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), || {
-                    let days_back = periods_back(*n)?;
+                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), |n| {
+                    let days_back = periods_back(n)?;
                     let now_midnight = resolve_local(&timezone, now_date.at(0, 0, 0, 0))?;
                     // Cutoff is midnight of the day N days ago.
                     let seconds = days_back.checked_mul(86_400)?;
@@ -335,8 +388,8 @@ pub fn apply_retention_rules_with_reasons(
                 keep_latest_per_period(snapshots_sorted, |s| s.timestamp.date(), cutoff)
             }
             RetentionRule::KeepHourly(n) => {
-                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), || {
-                    let hours_back = periods_back(*n)?;
+                let cutoff = period_cutoff(*n, all_cutoff.clone(), now.clone(), |n| {
+                    let hours_back = periods_back(n)?;
                     // Truncate 'now' to the start of the current hour. The
                     // subsecond component is intentionally left unchanged, and
                     // a failed field update falls back to `now` as before.
@@ -378,7 +431,10 @@ pub fn apply_retention_rules_with_reasons(
 
     // Ensure minimum number of snapshots are kept
     if let Some(min) = keep_min {
-        let target = min.min(snapshots_sorted.len());
+        let target = match min {
+            RetentionCount::All => snapshots_sorted.len(),
+            RetentionCount::Limited(n) => n.get().min(snapshots_sorted.len()),
+        };
         if snapshots_to_keep.len() < target {
             for entry in snapshots_sorted.iter().rev() {
                 if snapshots_to_keep.len() >= target {
@@ -593,7 +649,7 @@ pub fn build_forget_plan(
     filter: &ForgetFilter,
     group_by: &[GroupBy],
     rules: &[RetentionRule],
-    keep_min: Option<usize>,
+    keep_min: Option<RetentionCount>,
     now: DateTime,
 ) -> ForgetPlan {
     let mut in_scope = filter_snapshots_by_hosts(snapshots.iter().copied(), &filter.hosts);
@@ -693,6 +749,11 @@ mod tests {
 
     use super::*;
     use crate::{common::time, repository::snapshot::SnapshotEntryList};
+
+    /// Test-only shorthand for a positive count.
+    fn n(count: usize) -> RetentionCount {
+        RetentionCount::new(count).unwrap()
+    }
 
     /// Creates a mock snapshot ID from a u32 value in the hex string.
     fn create_id(val: u32) -> ID {
@@ -885,25 +946,25 @@ mod tests {
     #[test]
     fn test_retention_options_build_rules_in_stable_order() {
         let options = RetentionOptions {
-            keep_last: Some(2),
+            keep_last: Some(n(2)),
             keep_within: Some(days(7)),
-            keep_yearly: Some(1),
-            keep_monthly: Some(2),
-            keep_weekly: Some(3),
-            keep_daily: Some(4),
-            keep_hourly: Some(5),
+            keep_yearly: Some(n(1)),
+            keep_monthly: Some(n(2)),
+            keep_weekly: Some(n(3)),
+            keep_daily: Some(n(4)),
+            keep_hourly: Some(n(5)),
             keep_tags: Some(["important".to_string()].into_iter().collect()),
         };
         assert_eq!(
             options.to_rules(),
             vec![
-                RetentionRule::KeepLast(2),
+                RetentionRule::KeepLast(n(2)),
                 RetentionRule::KeepWithin(days(7)),
-                RetentionRule::KeepYearly(1),
-                RetentionRule::KeepMonthly(2),
-                RetentionRule::KeepWeekly(3),
-                RetentionRule::KeepDaily(4),
-                RetentionRule::KeepHourly(5),
+                RetentionRule::KeepYearly(n(1)),
+                RetentionRule::KeepMonthly(n(2)),
+                RetentionRule::KeepWeekly(n(3)),
+                RetentionRule::KeepDaily(n(4)),
+                RetentionRule::KeepHourly(n(5)),
                 RetentionRule::KeepTags(["important".to_string()].into_iter().collect()),
             ]
         );
@@ -912,7 +973,7 @@ mod tests {
     #[test]
     fn test_keep_last() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepLast(4)];
+        let rules = vec![RetentionRule::KeepLast(n(4))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -932,7 +993,7 @@ mod tests {
         // Snapshot 0 is only reachable through its "archive" tag, snapshot 49 is
         // the most recent one and is therefore kept by KeepLast as well.
         let rules = vec![
-            RetentionRule::KeepLast(1),
+            RetentionRule::KeepLast(n(1)),
             RetentionRule::KeepTags(BTreeSet::from(["archive".to_string()])),
         ];
         let reasons = apply_retention_rules_with_reasons(
@@ -950,11 +1011,11 @@ mod tests {
     #[test]
     fn test_reasons_report_keep_min() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepLast(1)];
+        let rules = vec![RetentionRule::KeepLast(n(1))];
         let reasons = apply_retention_rules_with_reasons(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
-            Some(3),
+            Some(n(3)),
             test_now(),
         );
 
@@ -966,9 +1027,12 @@ mod tests {
 
     #[test]
     fn test_rule_labels() {
-        assert_eq!(RetentionRule::KeepLast(10).label(), "last(10)");
-        assert_eq!(RetentionRule::KeepLast(10).name(), "last");
-        assert_eq!(RetentionRule::KeepDaily(usize::MAX).label(), "daily(all)");
+        assert_eq!(RetentionRule::KeepLast(n(10)).label(), "last(10)");
+        assert_eq!(RetentionRule::KeepLast(n(10)).name(), "last");
+        assert_eq!(
+            RetentionRule::KeepDaily(RetentionCount::All).label(),
+            "daily(all)"
+        );
         assert_eq!(
             RetentionRule::KeepTags(BTreeSet::from(["a".to_string(), "b".to_string()])).label(),
             "tags(a,b)"
@@ -979,7 +1043,7 @@ mod tests {
     fn test_keep_yearly() {
         let snapshots = create_mock_snapshots();
 
-        let rules = vec![RetentionRule::KeepYearly(5)];
+        let rules = vec![RetentionRule::KeepYearly(n(5))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1001,7 +1065,7 @@ mod tests {
     #[test]
     fn test_keep_monthly() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepMonthly(5)];
+        let rules = vec![RetentionRule::KeepMonthly(n(5))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1024,7 +1088,7 @@ mod tests {
     #[test]
     fn test_keep_weekly() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepWeekly(8)];
+        let rules = vec![RetentionRule::KeepWeekly(n(8))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1049,7 +1113,7 @@ mod tests {
     #[test]
     fn test_keep_daily() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepDaily(10)];
+        let rules = vec![RetentionRule::KeepDaily(n(10))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1126,8 +1190,8 @@ mod tests {
     fn test_keep_multiple_rules() {
         let snapshots = create_mock_snapshots();
         let rules = vec![
-            RetentionRule::KeepLast(3),    // Keeps {47, 48, 49}
-            RetentionRule::KeepMonthly(5), // Keeps {23, 24, 25, 28, 49}
+            RetentionRule::KeepLast(n(3)),    // Keeps {47, 48, 49}
+            RetentionRule::KeepMonthly(n(5)), // Keeps {23, 24, 25, 28, 49}
             RetentionRule::KeepTags(["important"].into_iter().map(|s| s.to_string()).collect()), // Keeps {39, 42}
         ];
         let kept_ids = apply_retention_rules(
@@ -1165,7 +1229,7 @@ mod tests {
             create_snapshot(5, now.clone(), &[], None),
         ];
 
-        let rules = vec![RetentionRule::KeepHourly(3)];
+        let rules = vec![RetentionRule::KeepHourly(n(3))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1231,7 +1295,7 @@ mod tests {
             &refs,
             &filter,
             &[],
-            &[RetentionRule::KeepLast(1)],
+            &[RetentionRule::KeepLast(n(1))],
             None,
             test_now(),
         );
@@ -1261,7 +1325,7 @@ mod tests {
             &refs,
             &filter,
             &[],
-            &[RetentionRule::KeepLast(1)],
+            &[RetentionRule::KeepLast(n(1))],
             None,
             test_now(),
         );
@@ -1290,7 +1354,7 @@ mod tests {
             &refs,
             &ForgetFilter::default(),
             &[],
-            &[RetentionRule::KeepLast(1)],
+            &[RetentionRule::KeepLast(n(1))],
             None,
             test_now(),
         );
@@ -1303,7 +1367,7 @@ mod tests {
             &refs,
             &ForgetFilter::default(),
             &[GroupBy::Host],
-            &[RetentionRule::KeepLast(1)],
+            &[RetentionRule::KeepLast(n(1))],
             None,
             test_now(),
         );
@@ -1341,7 +1405,7 @@ mod tests {
             &refs,
             &ForgetFilter::default(),
             &[GroupBy::Host, GroupBy::Paths, GroupBy::Tags],
-            &[RetentionRule::KeepLast(1)],
+            &[RetentionRule::KeepLast(n(1))],
             None,
             test_now(),
         );
@@ -1383,7 +1447,7 @@ mod tests {
             &refs,
             &ForgetFilter::default(),
             &[GroupBy::Paths],
-            &[RetentionRule::KeepLast(1)],
+            &[RetentionRule::KeepLast(n(1))],
             None,
             test_now(),
         );
@@ -1409,8 +1473,8 @@ mod tests {
             &refs,
             &ForgetFilter::default(),
             &[GroupBy::Host],
-            &[RetentionRule::KeepLast(1)],
-            Some(2),
+            &[RetentionRule::KeepLast(n(1))],
+            Some(n(2)),
             test_now(),
         );
 
@@ -1430,11 +1494,11 @@ mod tests {
         let snapshots = create_mock_snapshots();
 
         // KeepLast(2) would keep only {48, 49}
-        let rules = vec![RetentionRule::KeepLast(2)];
+        let rules = vec![RetentionRule::KeepLast(n(2))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
-            Some(5),
+            Some(n(5)),
             test_now(),
         );
 
@@ -1452,11 +1516,11 @@ mod tests {
         let snapshots = create_mock_snapshots();
 
         // KeepLast(10) already keeps more than 5
-        let rules = vec![RetentionRule::KeepLast(10)];
+        let rules = vec![RetentionRule::KeepLast(n(10))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
-            Some(5),
+            Some(n(5)),
             test_now(),
         );
 
@@ -1466,11 +1530,10 @@ mod tests {
 
     #[test]
     fn test_keep_yearly_all_keeps_latest_per_year() {
-        // "all" is parsed as usize::MAX by the CLI (`--keep-yearly all`). It must
-        // keep the latest snapshot of EVERY year present (deduping within a year),
-        // not keep zero and not keep every snapshot.
+        // "all" must keep the latest snapshot of EVERY year present (deduping
+        // within a year), not keep zero and not keep every snapshot.
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepYearly(usize::MAX)];
+        let rules = vec![RetentionRule::KeepYearly(RetentionCount::All)];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1491,8 +1554,8 @@ mod tests {
     #[test]
     fn test_period_rules_all_keep_every_isolated_period() {
         // Each snapshot is one year apart, so every one is alone in its own
-        // year / month / week / day / hour bucket. With the "all" value
-        // (usize::MAX) every period rule must therefore keep all of them.
+        // year / month / week / day / hour bucket. With "all" every period rule
+        // must therefore keep all of them.
         let now = test_now();
         let snapshots = [
             create_snapshot(0, now.clone() - days(365 * 4), &[], None),
@@ -1504,11 +1567,11 @@ mod tests {
         let all_ids = create_expected_ids(&[0, 1, 2, 3, 4]);
 
         for rule in [
-            RetentionRule::KeepYearly(usize::MAX),
-            RetentionRule::KeepMonthly(usize::MAX),
-            RetentionRule::KeepWeekly(usize::MAX),
-            RetentionRule::KeepDaily(usize::MAX),
-            RetentionRule::KeepHourly(usize::MAX),
+            RetentionRule::KeepYearly(RetentionCount::All),
+            RetentionRule::KeepMonthly(RetentionCount::All),
+            RetentionRule::KeepWeekly(RetentionCount::All),
+            RetentionRule::KeepDaily(RetentionCount::All),
+            RetentionRule::KeepHourly(RetentionCount::All),
         ] {
             let kept_ids = apply_retention_rules(
                 &snapshots.iter().collect::<Vec<_>>(),
@@ -1527,7 +1590,7 @@ mod tests {
     fn test_keep_min_none() {
         let snapshots = create_mock_snapshots();
 
-        let rules = vec![RetentionRule::KeepLast(2)];
+        let rules = vec![RetentionRule::KeepLast(n(2))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1548,7 +1611,7 @@ mod tests {
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
-            Some(1),
+            Some(n(1)),
             test_now(),
         );
 
@@ -1568,8 +1631,8 @@ mod tests {
     #[test]
     fn test_empty_snapshot_list_with_keep_min() {
         let empty: Vec<&SnapshotEntry> = vec![];
-        let rules = vec![RetentionRule::KeepLast(10)];
-        let kept_ids = apply_retention_rules(&empty, &rules, Some(5), test_now());
+        let rules = vec![RetentionRule::KeepLast(n(10))];
+        let kept_ids = apply_retention_rules(&empty, &rules, Some(n(5)), test_now());
         // keep_min is capped to total count (0), so nothing is kept.
         assert!(kept_ids.is_empty());
     }
@@ -1577,7 +1640,7 @@ mod tests {
     #[test]
     fn test_keep_last_exceeds_count() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepLast(100)];
+        let rules = vec![RetentionRule::KeepLast(n(100))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
@@ -1592,11 +1655,11 @@ mod tests {
     fn test_keep_min_exceeds_total() {
         let snapshots = create_mock_snapshots();
         // KeepLast(2) keeps 2, but keep_min=200 asks for more than total.
-        let rules = vec![RetentionRule::KeepLast(2)];
+        let rules = vec![RetentionRule::KeepLast(n(2))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
-            Some(200),
+            Some(n(200)),
             test_now(),
         );
         // keep_min is capped at total count (50).
@@ -1608,11 +1671,11 @@ mod tests {
         let snapshots = create_mock_snapshots();
         // KeepMonthly(2) keeps {28, 49} (latest in Apr and May 2025).
         // keep_min=10 forces 10 total: the 2 from the rule + 8 more from the end.
-        let rules = vec![RetentionRule::KeepMonthly(2)];
+        let rules = vec![RetentionRule::KeepMonthly(n(2))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,
-            Some(10),
+            Some(n(10)),
             test_now(),
         );
         assert_eq!(kept_ids.len(), 10);
@@ -1702,7 +1765,7 @@ mod tests {
             create_snapshot(1, create_datetime((2025, 1, 1), (0, 0, 1), 0), &[], None),
         ];
         // KeepYearly(2) keeps the latest per year: both are in different years.
-        let rules = vec![RetentionRule::KeepYearly(2)];
+        let rules = vec![RetentionRule::KeepYearly(n(2))];
         let kept_ids =
             apply_retention_rules(&snapshots.iter().collect::<Vec<_>>(), &rules, None, now);
         assert_eq!(kept_ids, create_expected_ids(&[0, 1]));
@@ -1722,7 +1785,7 @@ mod tests {
             create_snapshot(1, create_datetime((2025, 5, 1), (0, 0, 1), 0), &[], None),
         ];
         // KeepMonthly(2) keeps the latest per month: both are in different months.
-        let rules = vec![RetentionRule::KeepMonthly(2)];
+        let rules = vec![RetentionRule::KeepMonthly(n(2))];
         let kept_ids =
             apply_retention_rules(&snapshots.iter().collect::<Vec<_>>(), &rules, None, now);
         assert_eq!(kept_ids, create_expected_ids(&[0, 1]));
@@ -1731,7 +1794,7 @@ mod tests {
     #[test]
     fn test_keep_last_one() {
         let snapshots = create_mock_snapshots();
-        let rules = vec![RetentionRule::KeepLast(1)];
+        let rules = vec![RetentionRule::KeepLast(n(1))];
         let kept_ids = apply_retention_rules(
             &snapshots.iter().collect::<Vec<_>>(),
             &rules,

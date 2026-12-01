@@ -550,6 +550,7 @@ mod tests {
         },
         repository::{
             repo::{Auth, THIS_REPOSITORY_VERSION},
+            retention::RetentionCount,
             snapshot::{Snapshot, SnapshotEntry},
         },
     };
@@ -597,8 +598,8 @@ mod tests {
             repo,
             Arc::new(entries),
             Some(cmd_forget::CmdArgs {
-                keep_last: Some(1),
-                keep_min: Some(2),
+                keep_last: RetentionCount::new(1),
+                keep_min: RetentionCount::new(2),
                 force,
                 ..Default::default()
             }),

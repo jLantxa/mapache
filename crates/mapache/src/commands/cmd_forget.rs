@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, str::FromStr, sync::Arc};
 
 use clap::{ArgGroup, Parser};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,8 @@ use crate::{
     repository::{
         repo::{REPO_DROPPED_EXTENSION, Repository},
         retention::{
-            ForgetFilter, GroupBy, KeepReason, RetentionOptions, RetentionRule, build_forget_plan,
+            ForgetFilter, GroupBy, KeepReason, RetentionCount, RetentionOptions, RetentionRule,
+            build_forget_plan,
         },
         snapshot::{SnapshotEntry, SnapshotEntryList, SnapshotStream},
     },
@@ -105,9 +106,9 @@ pub struct CmdArgs {
     pub group_by: Vec<GroupBy>,
 
     /// Keep the last N snapshots. N must be greater than 0 or "all".
-    #[arg(long, value_parser = parse_retention_number, group = "retention_rules")]
+    #[arg(long, value_parser = RetentionCount::from_str, group = "retention_rules")]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_last: Option<usize>,
+    pub keep_last: Option<RetentionCount>,
 
     /// Keep snapshots within a specified duration (e.g., '1d', '2w', '3m', '4y', '5h', '6s').
     #[arg(long, value_parser = utils::parse_duration_string, group = "retention_rules")]
@@ -115,29 +116,29 @@ pub struct CmdArgs {
     pub keep_within: Option<Duration>,
 
     /// Keep N yearly snapshots. N must be greater than 0 or "all".
-    #[arg(long, value_parser = parse_retention_number, group = "retention_rules")]
+    #[arg(long, value_parser = RetentionCount::from_str, group = "retention_rules")]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_yearly: Option<usize>,
+    pub keep_yearly: Option<RetentionCount>,
 
     /// Keep N monthly snapshots. N must be greater than 0 or "all".
-    #[arg(long, value_parser = parse_retention_number, group = "retention_rules")]
+    #[arg(long, value_parser = RetentionCount::from_str, group = "retention_rules")]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_monthly: Option<usize>,
+    pub keep_monthly: Option<RetentionCount>,
 
     /// Keep N weekly snapshots. N must be greater than 0 or "all".
-    #[arg(long, value_parser = parse_retention_number, group = "retention_rules")]
+    #[arg(long, value_parser = RetentionCount::from_str, group = "retention_rules")]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_weekly: Option<usize>,
+    pub keep_weekly: Option<RetentionCount>,
 
     /// Keep N daily snapshots. N must be greater than 0 or "all".
-    #[arg(long, value_parser = parse_retention_number, group = "retention_rules")]
+    #[arg(long, value_parser = RetentionCount::from_str, group = "retention_rules")]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_daily: Option<usize>,
+    pub keep_daily: Option<RetentionCount>,
 
     /// Keep N hourly snapshots. N must be greater than 0 or "all".
-    #[arg(long, value_parser = parse_retention_number, group = "retention_rules")]
+    #[arg(long, value_parser = RetentionCount::from_str, group = "retention_rules")]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_hourly: Option<usize>,
+    pub keep_hourly: Option<RetentionCount>,
 
     /// Keep all snapshots with tags
     #[arg(long = "keep-tags", value_parser, group = "retention_rules")]
@@ -145,9 +146,9 @@ pub struct CmdArgs {
     pub keep_tags: Option<String>,
 
     /// Always keep at least N snapshots (after applying retention rules).
-    #[arg(long, value_parser = parse_retention_number)]
+    #[arg(long, value_parser = RetentionCount::from_str)]
     #[serde(deserialize_with = "deserialize_retention_opt")]
-    pub keep_min: Option<usize>,
+    pub keep_min: Option<RetentionCount>,
 
     /// Perform a dry run: show which snapshots would be removed without actually removing them.
     #[arg(long)]
@@ -176,12 +177,12 @@ impl CmdArgs {
             tags_str: None,
             hosts: Vec::new(),
             group_by: Vec::new(),
-            keep_last: Some(10),
+            keep_last: RetentionCount::new(10),
             keep_within: None,
-            keep_yearly: Some(1),
-            keep_monthly: Some(6),
-            keep_weekly: Some(4),
-            keep_daily: Some(7),
+            keep_yearly: RetentionCount::new(1),
+            keep_monthly: RetentionCount::new(6),
+            keep_weekly: RetentionCount::new(4),
+            keep_daily: RetentionCount::new(7),
             keep_hourly: None,
             keep_tags: Some("important,archive".to_string()),
             keep_min: None,
@@ -246,7 +247,7 @@ where
 
 fn deserialize_retention_opt<'de, D>(
     deserializer: D,
-) -> std::result::Result<Option<usize>, D::Error>
+) -> std::result::Result<Option<RetentionCount>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -259,35 +260,15 @@ where
 
     let opt = Option::<RetentionValue>::deserialize(deserializer)?;
     match opt {
-        Some(RetentionValue::Number(n)) => {
-            if n > 0 {
-                Ok(Some(n))
-            } else {
-                Err(serde::de::Error::custom(
-                    "retention number must be greater than 0",
-                ))
-            }
-        }
+        Some(RetentionValue::Number(n)) => RetentionCount::new(n)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("retention number must be greater than 0")),
         Some(RetentionValue::String(s)) if s.eq_ignore_ascii_case("none") => Ok(None),
-        Some(RetentionValue::String(s)) => parse_retention_number(&s)
+        Some(RetentionValue::String(s)) => s
+            .parse::<RetentionCount>()
             .map(Some)
             .map_err(serde::de::Error::custom),
         None => Ok(None),
-    }
-}
-
-pub fn parse_retention_number(s: &str) -> std::result::Result<usize, String> {
-    if s == "all" {
-        Ok(usize::MAX)
-    } else {
-        let n = s
-            .parse::<isize>()
-            .map_err(|_| format!("'{s}' is not a valid number"))?;
-        if n > 0 {
-            Ok(n as usize)
-        } else {
-            Err("retention number must be greater than 0".to_string())
-        }
     }
 }
 
@@ -735,7 +716,7 @@ mod tests {
 
             let mut cli = CmdArgs::try_parse_from(["forget", "--keep-last", "2"]).unwrap();
             cli.merge(args);
-            assert_eq!(cli.keep_last, Some(2));
+            assert_eq!(cli.keep_last, RetentionCount::new(2));
             assert_eq!(cli.keep_daily, None);
             assert_eq!(cli.keep_within, None);
             assert_eq!(cli.keep_tags, None);
@@ -746,7 +727,11 @@ mod tests {
     #[test]
     fn config_retention_counts_preserve_validation() {
         for field in COUNT_FIELDS {
-            for (value, expected) in [("3", 3), ("\"3\"", 3), ("\"all\"", usize::MAX)] {
+            for (value, expected) in [
+                ("3", serde_json::json!(3)),
+                ("\"3\"", serde_json::json!(3)),
+                ("\"all\"", serde_json::json!("all")),
+            ] {
                 let args: CmdArgs =
                     toml::from_str(&format!("{field} = {value}")).expect("valid count must parse");
                 assert_eq!(serde_json::to_value(args).unwrap()[field], expected);
@@ -801,7 +786,7 @@ mod tests {
     fn keep_last_accepts_all() {
         let args = CmdArgs::try_parse_from(["forget", "--keep-last", "all"])
             .expect("--keep-last all must parse");
-        assert_eq!(args.keep_last, Some(usize::MAX));
+        assert_eq!(args.keep_last, Some(RetentionCount::All));
     }
 
     #[test]

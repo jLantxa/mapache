@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- TUI retention rules configured as `all` are no longer dropped. The screen
+  used to render the internal maximum value, which the parser rejected, so
+  the preview could propose removing snapshots that should be kept.
 - `mapache snapshot --with-config` now honors `no-parent` from the snapshot
   config. An explicit `--parent` on the command line still takes precedence.
 - `mapache key delete` accepts `-y` as a short form of `--yes`.

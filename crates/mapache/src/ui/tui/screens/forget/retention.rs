@@ -3,7 +3,9 @@ use ratatui::{Frame, layout::Rect};
 
 use crate::{
     commands::cmd_forget,
-    repository::retention::{ForgetFilter, GroupBy, RetentionOptions, RetentionRule},
+    repository::retention::{
+        ForgetFilter, GroupBy, RetentionCount, RetentionOptions, RetentionRule,
+    },
     ui::tui::widgets::{Form, FormCommand, FormField, split_csv},
     utils,
 };
@@ -24,7 +26,6 @@ impl RetentionConfig {
             .and_then(|c| c.keep_tags.as_deref())
             .map(split_csv)
             .unwrap_or_default();
-
         let fields = vec![
             FormField::section("Basic"),
             FormField::text("Keep last:",
@@ -63,7 +64,7 @@ impl RetentionConfig {
             FormField::text("Keep min:",
                     config
                         .and_then(|args| args.keep_min)
-                        .map(|count| count.to_string())
+                        .map(|n| n.to_string())
                         .unwrap_or_default()).help("Keep at least N matching snapshots after applying retention rules ('all' keeps every one)."),
 
             FormField::section("Advanced - Filters / Deletion"),
@@ -113,7 +114,7 @@ impl RetentionConfig {
                     .err()
                     .map(|error| error.to_string())
             } else {
-                cmd_forget::parse_retention_number(value).err()
+                value.parse::<RetentionCount>().err()
             };
 
             if let Some(error) = error {
@@ -159,7 +160,7 @@ impl RetentionConfig {
             .unwrap_or_default()
     }
 
-    pub fn keep_min(&self) -> Option<usize> {
+    pub fn keep_min(&self) -> Option<RetentionCount> {
         self.keep_count("Keep min:")
     }
 
@@ -180,14 +181,13 @@ impl RetentionConfig {
         }
     }
 
-    /// Parse a keep-count field. Returns `None` for an empty or invalid entry;
-    /// `all` maps to [`usize::MAX`].
-    fn keep_count(&self, label: &str) -> Option<usize> {
+    /// Parse a keep-count field. Returns `None` for an empty or invalid entry.
+    fn keep_count(&self, label: &str) -> Option<RetentionCount> {
         let value = self.form.get_text_by_label(label)?;
         if value.is_empty() {
             return None;
         }
-        cmd_forget::parse_retention_number(value).ok()
+        value.parse::<RetentionCount>().ok()
     }
 
     pub fn to_rules(&self) -> Vec<RetentionRule> {
@@ -302,7 +302,25 @@ mod tests {
         let rc = make_config("all");
         let rules = rc.to_rules();
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0], RetentionRule::KeepLast(usize::MAX));
+        assert_eq!(rules[0], RetentionRule::KeepLast(RetentionCount::All));
+    }
+
+    #[test]
+    fn configured_keep_yearly_all_survives_round_trip() {
+        let config = cmd_forget::CmdArgs {
+            keep_yearly: Some(RetentionCount::All),
+            ..Default::default()
+        };
+        let retention = RetentionConfig::new(Some(&config));
+
+        assert_eq!(
+            retention.form.get_text_by_label("Keep yearly:"),
+            Some("all")
+        );
+        assert_eq!(
+            retention.to_rules(),
+            vec![RetentionRule::KeepYearly(RetentionCount::All)]
+        );
     }
 
     #[test]
@@ -332,8 +350,14 @@ mod tests {
 
         let rules = rc.to_rules();
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0], RetentionRule::KeepLast(3));
-        assert_eq!(rules[1], RetentionRule::KeepDaily(7));
+        assert_eq!(
+            rules[0],
+            RetentionRule::KeepLast(RetentionCount::new(3).unwrap())
+        );
+        assert_eq!(
+            rules[1],
+            RetentionRule::KeepDaily(RetentionCount::new(7).unwrap())
+        );
     }
 
     #[test]
@@ -357,7 +381,10 @@ mod tests {
         let rc = make_config_with_field("Keep weekly:", "2");
         let rules = rc.to_rules();
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0], RetentionRule::KeepWeekly(2));
+        assert_eq!(
+            rules[0],
+            RetentionRule::KeepWeekly(RetentionCount::new(2).unwrap())
+        );
     }
 
     #[test]
@@ -432,7 +459,7 @@ mod tests {
     #[test]
     fn retention_defaults_preserve_filters_keep_min_and_force() {
         let defaults = cmd_forget::CmdArgs {
-            keep_min: Some(3),
+            keep_min: RetentionCount::new(3),
             force: true,
             hosts: vec!["server".to_string()],
             tags_str: Some("daily,important".to_string()),
@@ -442,7 +469,7 @@ mod tests {
 
         let mut config = RetentionConfig::new(Some(&defaults));
         assert!(config.validate());
-        assert_eq!(config.keep_min(), Some(3));
+        assert_eq!(config.keep_min(), RetentionCount::new(3));
         assert!(config.force());
         assert_eq!(config.hosts(), defaults.hosts);
         assert_eq!(config.tags_filter(), vec!["daily", "important"]);
@@ -451,7 +478,7 @@ mod tests {
         );
         assert_eq!(
             make_config_with_field("Keep min:", "all").keep_min(),
-            Some(usize::MAX)
+            Some(RetentionCount::All)
         );
     }
 }

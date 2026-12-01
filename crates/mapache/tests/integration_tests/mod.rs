@@ -19,6 +19,7 @@ use mapache::{
     repository::{
         index::IndexMode,
         repo::{Auth, Repository},
+        retention::RetentionCount,
     },
 };
 
@@ -845,7 +846,7 @@ impl ForgetBuilder {
     }
 
     pub fn keep_last(mut self, count: usize) -> Self {
-        self.args.keep_last = Some(count);
+        self.args.keep_last = RetentionCount::new(count);
         self
     }
 

@@ -5,7 +5,10 @@ mod tests {
 
     use mapache::{
         commands::cmd_forget,
-        repository::{repo::SNAPSHOTS_DIR, retention::GroupBy},
+        repository::{
+            repo::SNAPSHOTS_DIR,
+            retention::{GroupBy, RetentionCount},
+        },
         utils,
     };
 
@@ -137,7 +140,7 @@ mod tests {
 
         let args = cmd_forget::CmdArgs {
             group_by: vec![GroupBy::Tags],
-            keep_last: Some(1),
+            keep_last: RetentionCount::new(1),
             force: true,
             ..Default::default()
         };

@@ -244,6 +244,8 @@ impl CmdArgs {
 
 impl Merge for CmdArgs {
     fn merge(&mut self, other: Self) {
+        let cli_parent = self.parent.is_some();
+
         if self.paths.is_empty() {
             self.paths = other.paths;
         }
@@ -261,7 +263,12 @@ impl Merge for CmdArgs {
         merge_opt(&mut self.tags_str, other.tags_str);
         merge_opt(&mut self.description, other.description);
 
-        // skip: no_parent
+        self.no_parent |= other.no_parent;
+        // An explicit `--parent` on the command line wins over `no-parent`
+        // from the config file; the CLI args are mutually exclusive.
+        if cli_parent {
+            self.no_parent = false;
+        }
 
         merge_flag(&mut self.no_scan, other.no_scan);
         merge_flag(&mut self.one_file_system, other.one_file_system);

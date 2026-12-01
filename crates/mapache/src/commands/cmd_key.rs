@@ -60,7 +60,7 @@ pub struct DeleteArgs {
     id: String,
 
     /// Skip the confirmation prompt
-    #[clap(long)]
+    #[clap(long, short = 'y')]
     pub yes: bool,
 }
 

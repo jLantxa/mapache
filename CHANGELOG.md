@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `mapache verify --sample` accepts both bare percentages (`10`) and percentages
+  with a `%` suffix (`10%`), matching other percentage options.
+
+### Fixed
+
+- `mapache snapshot --with-config` now honors `no-parent` from the snapshot
+  config. An explicit `--parent` on the command line still takes precedence.
+- `mapache key delete` accepts `-y` as a short form of `--yes`.
+
+### Documentation
+
+- Refreshed the manual's environment variable and global option tables, the
+  `config info`/`show` reference, and the `cargo install` version example.
+
 ## v0.9.0 (2026-11-30)
 
 ### Added

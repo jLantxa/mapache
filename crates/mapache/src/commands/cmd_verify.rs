@@ -238,7 +238,7 @@ pub struct CmdArgs {
     #[clap(long, default_value_t = false)]
     pub fail_early: bool,
 
-    /// Verify only a random percentage of packs (e.g. 10.5%)
+    /// Verify only a random percentage of packs (e.g. 10 or 10.5%)
     #[clap(long, value_parser = parse_sample_percentage, requires = "read_packs")]
     pub sample: Option<f64>,
 
@@ -258,15 +258,12 @@ pub struct CmdArgs {
 }
 
 fn parse_sample_percentage(s: &str) -> Result<f64, String> {
-    if !s.ends_with('%') {
-        return Err("sample percentage must end with '%' (e.g. 10.5%)".to_string());
-    }
-    let num_str = &s[..s.len() - 1];
+    let num_str = s.strip_suffix('%').unwrap_or(s);
     let val = num_str
         .parse::<f64>()
         .map_err(|_| format!("'{}' is not a valid number", num_str))?;
 
-    if !(0.0..=100.0).contains(&val) {
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
         return Err("sample percentage must be between 0 and 100".to_string());
     }
     Ok(val)
@@ -1517,5 +1514,21 @@ mod tests {
         assert_eq!(sample_pack_count(10, 50.0), 5);
         assert_eq!(sample_pack_count(10, 100.0), 10);
         assert_eq!(sample_pack_count(10, 0.01), 1);
+    }
+
+    #[test]
+    fn parse_sample_percentage_accepts_bare_and_percent() {
+        assert_eq!(parse_sample_percentage("10").unwrap(), 10.0);
+        assert_eq!(parse_sample_percentage("10.5%").unwrap(), 10.5);
+        assert_eq!(parse_sample_percentage("0").unwrap(), 0.0);
+        assert_eq!(parse_sample_percentage("100%").unwrap(), 100.0);
+    }
+
+    #[test]
+    fn parse_sample_percentage_rejects_invalid_values() {
+        assert!(parse_sample_percentage("101").is_err());
+        assert!(parse_sample_percentage("-1").is_err());
+        assert!(parse_sample_percentage("abc").is_err());
+        assert!(parse_sample_percentage("NaN").is_err());
     }
 }

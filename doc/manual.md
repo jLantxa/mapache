@@ -94,7 +94,7 @@ the [Rust toolchain](https://rustup.rs/) and a C toolchain, but no other
 build dependencies. To install a specific version:
 
 ```bash
-cargo install mapache --version 0.8.0
+cargo install mapache --version 0.9.0
 ```
 
 > **macOS:** the `mount` feature needs FUSE on your machine, which is up
@@ -1902,6 +1902,9 @@ include: `bash`, `zsh`, `fish`, `powershell`, `elvish`, and `nushell`.
 | `MAPACHE_REFRESH_RATE` | UI progress refresh rate in Hz (float) |
 | `MAPACHE_DEBUG_PATH` | Directory to write debug logs to |
 | `MAPACHE_DEBUG_LEVEL` | Debug log level: `trace`, `debug`, `info`, `warn`, `error`; unset disables the file logger |
+| `MAPACHE_MEMORY_BUDGET` | Memory budget for parallel work: `auto` or a size such as `4GiB` |
+| `MAPACHE_CPU_SCALE` | Scale CPU-derived parallelism (`0.25`–`4.0`) |
+| `MAPACHE_MAX_BLOCKING_THREADS` | Override the Tokio blocking thread pool cap |
 | `NO_COLOR` | Disable colour in the TUI (equivalent to `--color never`) |
 
 If `MAPACHE_REPOSITORY` is set, the `-r` flag can be omitted for all commands.
@@ -1935,6 +1938,8 @@ use a repository connection, and `config` only reads `--with-config`.
 | `--auth-file <PATH>` | File with username on the first line and password on the second line |
 | `--password-command <COMMAND>` | Shell command that prints repository credentials as JSON |
 | `--pack-size <MIB>` | Pack target size in MiB (4–4095, default: 16) |
+| `--memory-budget <SIZE>` | Memory budget for parallel work: `auto` or a size such as `4GiB` |
+| `--cpu-scale <SCALE>` | Scale CPU-derived parallelism (`0.25`–`4.0`) |
 | `-k, --key-file <PATH>` | Path to an external key file |
 | `--quiet` | Suppress all logging output (verbosity = 0) |
 | `-v, --verbosity <0-3>` | Verbosity level (0 = quiet, 3 = most verbose) |
@@ -1945,6 +1950,7 @@ use a repository connection, and `config` only reads `--with-config`.
 | `--retry-lock <DUR>` | Retry acquiring a lock for a duration (e.g., `5m`, `30s`, `5m30s`) |
 | `--limit-upload <SPEED>` | Upload bandwidth limit (e.g., `10MB/s`, `500KB/s`, `1G`) |
 | `--limit-download <SPEED>` | Download bandwidth limit (e.g., `10MB/s`, `500KB/s`, `1G`) |
+| `--index-mode <MODE>` | Index loading mode: `eager` or `lazy` |
 | `--json` | Output results in JSON format (supported by most commands) |
 | `--pre-hook <CMD>` | Shell command to run before the main command (overrides TOML config) |
 | `--post-hook <CMD>` | Shell command to run after the main command (overrides TOML config) |
@@ -2219,7 +2225,7 @@ mapache verify -r <URL>
   --repair                Repair corrupt packs via ECC sidecars
   --with-cache            Use local cache (disabled by default)
   --fail-early            Stop on first error
-  --sample <%>            Verify random sample of packs (e.g., 10.5%)
+  --sample <PCT>          Verify random sample of packs (e.g., 10 or 10.5%)
   --dump-pack-blobs <FILE> Dump all blob descriptors to a plain-text file
   --pre-hook <CMD>        Shell command to run before verify (overrides config)
   --post-hook <CMD>       Shell command to run after verify (overrides config)
@@ -2433,7 +2439,12 @@ Manage repository configuration.
 ```
 mapache config template [--output <PATH>]
   --output <PATH>         Write template to file instead of stdout
+
+mapache config info [--with-config <PATH>]
 ```
+
+`info` (alias `show`) prints the effective global settings, parallelism plan,
+and group budget breakdown.
 
 ### `mapache tui`
 

@@ -12,12 +12,8 @@
 - Cache read/write/invalidation errors no longer abort commands. Cache misses,
   unreadable or poisoned cache entries, failed cache writes, and failed cache
   invalidations are logged as warnings and the backend is used as the source of
-  truth. For content-addressed cacheable objects (pack/snapshot/index/key,
-  identified by storage hint and ID filename), cached bytes are verified against
-  the content ID; invalid cache entries are invalidated and re-downloaded, or
-  bypassed when they cannot be safely removed. Stale cache entries that cannot
-  be invalidated after a backend rename are blocked from being served to avoid
-  returning stale data.
+  truth. Stale cache entries that cannot be invalidated after a backend rename
+  are blocked from being served to avoid returning stale data.
 - TUI retention rules configured as `all` are no longer dropped. The screen
   used to render the internal maximum value, which the parser rejected, so
   the preview could propose removing snapshots that should be kept.

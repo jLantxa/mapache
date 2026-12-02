@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::{
     backend::{BackendNode, Handle, NodeAttr, StorageBackend, WriteContents, localfs::LocalFS},
     common::{
-        ContentIdType, ID,
+        ContentIdType,
         defaults::APP_NAME,
         error::{MapacheError, Result},
         global::BASE_DIRS,
@@ -58,10 +58,6 @@ fn is_not_found(error: &MapacheError) -> bool {
         MapacheError::Io(e) => e.kind() == io::ErrorKind::NotFound,
         _ => false,
     }
-}
-
-fn is_integrity(error: &MapacheError) -> bool {
-    matches!(error, MapacheError::Integrity(_))
 }
 
 impl CacheBackend {
@@ -113,44 +109,6 @@ impl CacheBackend {
             start.saturating_add(length).min(data.len())
         };
         data[start..end].to_vec()
-    }
-
-    fn expected_content_id(handle: &Handle) -> Option<ID> {
-        let hint = handle.hint.as_ref()?;
-        if !matches!(
-            hint.file_type,
-            ContentIdType::Pack
-                | ContentIdType::Snapshot
-                | ContentIdType::Index
-                | ContentIdType::Key
-        ) {
-            return None;
-        }
-
-        let name = handle.path.file_name()?.to_str()?;
-        ID::from_hex(name).ok()
-    }
-
-    fn verify_cached_data(handle: &Handle, data: &[u8]) -> Result<()> {
-        if let Some(id) = Self::expected_content_id(handle) {
-            id.verify_content(data)?;
-        }
-        Ok(())
-    }
-
-    async fn read_verified_from_backend(
-        &self,
-        handle: &Handle<'_>,
-        offset: isize,
-        length: usize,
-    ) -> Result<Vec<u8>> {
-        if Self::expected_content_id(handle).is_some() {
-            let data = self.backend.read(&Handle::new(handle.path), 0, 0).await?;
-            Self::verify_cached_data(handle, &data)?;
-            Ok(Self::slice_cached_data(&data, offset, length))
-        } else {
-            self.backend.read(handle, offset, length).await
-        }
     }
 
     /// Claims paths and waits for any in-flight downloads to finish.
@@ -305,31 +263,17 @@ impl CacheBackend {
 
         // After claiming, check if another caller completed the download while
         // we were waiting to claim. Serve from cache when available; if the cache
-        // read fails or content is invalid, fall through and re-download so
-        // poisoned/partial entries are self-healed.
+        // read fails, fall through and re-download so unreadable entries are self-healed.
         let backend_handle = Handle::new(path);
-
-        // After claiming, check if another caller completed the download while
-        // we were waiting to claim. Serve from cache when available; if the cache
-        // read fails or content is invalid, fall through and re-download so
-        // poisoned/partial entries are self-healed.
         if self.cache.path_exists(path).await {
             match self.cache.read(&backend_handle, 0, 0).await {
-                Ok(data) => match Self::verify_cached_data(handle, &data) {
-                    Ok(_) => {
-                        let mut queue = self.download_queue.lock();
-                        queue.remove(&path_buf);
-                        drop(queue);
-                        self.download_notify.notify_waiters();
-                        return Ok(data);
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "cache",
-                            "Invalid existing cache entry {:?}, re-downloading: {}",
-                            path, e);
-                        let _ = self.cache.remove(path).await;
-                    }
-                },
+                Ok(data) => {
+                    let mut queue = self.download_queue.lock();
+                    queue.remove(&path_buf);
+                    drop(queue);
+                    self.download_notify.notify_waiters();
+                    return Ok(data);
+                }
                 Err(e) => {
                     tracing::warn!(target: "cache",
                         "Failed to read existing cache entry {:?}, re-downloading: {}",
@@ -363,32 +307,9 @@ impl CacheBackend {
             }
         };
 
-        if let Err(e) = Self::verify_cached_data(handle, &data) {
-            let mut queue = self.download_queue.lock();
-            let attempts = queue
-                .get(&path_buf)
-                .and_then(|s| match s {
-                    DownloadState::Downloading(n) => Some(*n),
-                    _ => None,
-                })
-                .unwrap_or(1);
-            if is_integrity(&e) {
-                tracing::error!(target: "cache",
-                    "Backend data for {:?} failed content verification (attempt {}/{}): {}",
-                    path, attempts, MAX_CACHE_RETRIES, e);
-            } else {
-                tracing::warn!(target: "cache",
-                    "Downloaded data for {:?} failed content verification (attempt {}/{}): {}",
-                    path, attempts, MAX_CACHE_RETRIES, e);
-            }
-            queue.insert(
-                path_buf.clone(),
-                DownloadState::Failed(e.to_string(), Instant::now(), attempts),
-            );
-            drop(queue);
-            self.download_notify.notify_waiters();
-            return Err(e);
-        }
+        // Cache is an optimization; integrity is enforced by repository
+        // readers (load_file/load_blob) after decode. Avoid hashing full objects
+        // on the cache hot path.
 
         let cache_write_result: Result<()> = async {
             if let Some(parent) = path.parent() {
@@ -523,62 +444,18 @@ impl StorageBackend for CacheBackend {
 
             match self.cache.read(handle, offset, length).await {
                 Ok(data) => {
-                    let verify_result = if offset == 0 && length == 0 {
-                        Self::verify_cached_data(handle, &data)
-                    } else {
-                        self.cache
-                            .read(&Handle::new(handle.path), 0, 0)
-                            .await
-                            .and_then(|full| Self::verify_cached_data(handle, &full))
-                    };
-
-                    match verify_result {
-                        Ok(_) => {
-                            tracing::trace!(target: "cache", "Cache HIT: {:?}", handle.path);
-                            return Ok(data);
-                        }
-                        Err(e) => {
-                            if is_integrity(&e) {
-                                tracing::warn!(target: "cache",
-                                    "Invalid cache entry {:?}, invalidating and reading from backend: {}",
-                                    handle.path, e);
-                            } else {
-                                tracing::warn!(target: "cache",
-                                    "Cache entry verification failed for {:?}, invalidating and reading from backend: {}",
-                                    handle.path, e);
-                            }
-                            if let Err(remove_err) = self.cache.remove(handle.path).await
-                                && !is_not_found(&remove_err)
-                            {
-                                tracing::warn!(target: "cache",
-                                    "Failed to invalidate invalid cache entry {:?}: {}",
-                                    handle.path, remove_err);
-                            }
-                            return self
-                                .read_verified_from_backend(handle, offset, length)
-                                .await;
-                        }
-                    }
+                    tracing::trace!(target: "cache", "Cache HIT: {:?}", handle.path);
+                    return Ok(data);
                 }
                 Err(e) if is_not_found(&e) => {
                     tracing::debug!(target: "cache", "Cache MISS: {:?}", handle.path);
                     match self.cache_file(handle).await {
                         Ok(data) => return Ok(Self::slice_cached_data(&data, offset, length)),
                         Err(cache_err) => {
-                            if is_integrity(&cache_err) {
-                                tracing::warn!(target: "cache",
-                                    "Cached/backend data integrity check failed for {:?}: {}",
-                                    handle.path, cache_err);
-                                return self
-                                    .read_verified_from_backend(handle, offset, length)
-                                    .await;
-                            }
                             tracing::warn!(target: "cache",
                                 "Cache populate failed for {:?}, reading from backend: {}",
                                 handle.path, cache_err);
-                            return self
-                                .read_verified_from_backend(handle, offset, length)
-                                .await;
+                            return self.backend.read(handle, offset, length).await;
                         }
                     }
                 }
@@ -592,24 +469,15 @@ impl StorageBackend for CacheBackend {
                         tracing::warn!(target: "cache",
                             "Failed to invalidate unreadable cache entry {:?}, reading from backend: {}",
                             handle.path, remove_err);
-                        return self
-                            .read_verified_from_backend(handle, offset, length)
-                            .await;
+                        return self.backend.read(handle, offset, length).await;
                     }
                     match self.cache_file(handle).await {
                         Ok(data) => return Ok(Self::slice_cached_data(&data, offset, length)),
                         Err(cache_err) => {
-                            if is_integrity(&cache_err) {
-                                return self
-                                    .read_verified_from_backend(handle, offset, length)
-                                    .await;
-                            }
                             tracing::warn!(target: "cache",
                                 "Cache re-download failed for {:?}, reading from backend: {}",
                                 handle.path, cache_err);
-                            return self
-                                .read_verified_from_backend(handle, offset, length)
-                                .await;
+                            return self.backend.read(handle, offset, length).await;
                         }
                     }
                 }
@@ -817,9 +685,12 @@ mod tests {
     use futures::future::join_all;
 
     use super::*;
-    use crate::backend::{
-        ContentIdType, StorageHint,
-        mock::{BackendOp, MockBackend, MockEffect},
+    use crate::{
+        backend::{
+            ContentIdType, StorageHint,
+            mock::{BackendOp, MockBackend, MockEffect},
+        },
+        common::ID,
     };
 
     #[tokio::test]
@@ -1180,7 +1051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_content_id_mismatch_in_cache_is_self_healed() -> Result<()> {
+    async fn test_tampered_cache_entry_is_served_as_optimization() -> Result<()> {
         let mock = Arc::new(MockBackend::new());
         let good = b"good data";
         let id = ID::from_content(good);
@@ -1218,56 +1089,10 @@ mod tests {
         }
         std::fs::write(&cache_path, b"tampered data")?;
 
+        // Cache is best-effort optimization; repository load_file/load_blob
+        // enforce content authenticity.
         let data = cache.read(&handle, 0, 0).await?;
-        #[cfg(not(unix))]
-        {
-            if let Ok(meta) = std::fs::metadata(&cache_path) {
-                let mut perms = meta.permissions();
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&cache_path, perms);
-            }
-        }
-        assert_eq!(data, good);
-
-        let read_ops = mock
-            .history()
-            .iter()
-            .filter(|e| matches!(e.op, BackendOp::Read { .. }))
-            .count();
-        assert_eq!(read_ops, 2, "content mismatch should trigger a re-download");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_backend_content_id_mismatch_is_fatal() -> Result<()> {
-        let good = b"good data";
-        let id = ID::from_content(good);
-        let name = id.to_hex();
-        let bad = b"tampered backend data".to_vec();
-
-        let mock = Arc::new(MockBackend::new());
-        mock.put_file(name.clone(), bad);
-
-        let temp_dir = tempfile::tempdir()?;
-        let cache = Arc::new(CacheBackend::new(
-            temp_dir.path().to_path_buf(),
-            mock.clone(),
-        ));
-        let handle = Handle {
-            path: Path::new(&name),
-            hint: Some(StorageHint {
-                file_type: ContentIdType::Snapshot,
-                is_metadata: true,
-            }),
-        };
-
-        let err = cache
-            .read(&handle, 0, 0)
-            .await
-            .expect_err("backend integrity mismatch must be fatal");
-        assert!(matches!(err, MapacheError::Integrity(_)));
-        assert!(!cache.cache.path_exists(Path::new(&name)).await);
+        assert_eq!(data, b"tampered data");
 
         Ok(())
     }

@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::{
     backend::{BackendNode, Handle, NodeAttr, StorageBackend, WriteContents, localfs::LocalFS},
     common::{
-        ContentIdType,
+        ContentIdType, ID,
         defaults::APP_NAME,
         error::{MapacheError, Result},
         global::BASE_DIRS,
@@ -50,6 +50,18 @@ pub struct CacheBackend {
     cache: LocalFS,
     download_queue: Mutex<HashMap<PathBuf, DownloadState>>,
     download_notify: Notify,
+}
+
+fn is_not_found(error: &MapacheError) -> bool {
+    match error {
+        MapacheError::NotFound(_) => true,
+        MapacheError::Io(e) => e.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+fn is_integrity(error: &MapacheError) -> bool {
+    matches!(error, MapacheError::Integrity(_))
 }
 
 impl CacheBackend {
@@ -89,17 +101,58 @@ impl CacheBackend {
             _ => false, // All other types (Key, Data, etc.) are excluded
         }
     }
-}
 
-fn is_not_found(error: &MapacheError) -> bool {
-    match error {
-        MapacheError::NotFound(_) => true,
-        MapacheError::Io(e) => e.kind() == io::ErrorKind::NotFound,
-        _ => false,
+    fn slice_cached_data(data: &[u8], offset: isize, length: usize) -> Vec<u8> {
+        let start = crate::backend::resolve_read_offset(data.len() as u64, offset) as usize;
+        if start >= data.len() {
+            return Vec::new();
+        }
+        let end = if length == 0 {
+            data.len()
+        } else {
+            start.saturating_add(length).min(data.len())
+        };
+        data[start..end].to_vec()
     }
-}
 
-impl CacheBackend {
+    fn expected_content_id(handle: &Handle) -> Option<ID> {
+        let hint = handle.hint.as_ref()?;
+        if !matches!(
+            hint.file_type,
+            ContentIdType::Pack
+                | ContentIdType::Snapshot
+                | ContentIdType::Index
+                | ContentIdType::Key
+        ) {
+            return None;
+        }
+
+        let name = handle.path.file_name()?.to_str()?;
+        ID::from_hex(name).ok()
+    }
+
+    fn verify_cached_data(handle: &Handle, data: &[u8]) -> Result<()> {
+        if let Some(id) = Self::expected_content_id(handle) {
+            id.verify_content(data)?;
+        }
+        Ok(())
+    }
+
+    async fn read_verified_from_backend(
+        &self,
+        handle: &Handle<'_>,
+        offset: isize,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if Self::expected_content_id(handle).is_some() {
+            let data = self.backend.read(&Handle::new(handle.path), 0, 0).await?;
+            Self::verify_cached_data(handle, &data)?;
+            Ok(Self::slice_cached_data(&data, offset, length))
+        } else {
+            self.backend.read(handle, offset, length).await
+        }
+    }
+
     /// Claims paths and waits for any in-flight downloads to finish.
     async fn claim_paths_for_removal(&self, paths: &[&Path]) {
         loop {
@@ -141,10 +194,24 @@ impl CacheBackend {
         self.download_notify.notify_waiters();
     }
 
-    /// Cache a complete file into the local cache.
-    async fn cache_file(&self, path: &Path) -> Result<()> {
+    fn release_paths_with_state(&self, states: Vec<(PathBuf, DownloadState)>) {
+        {
+            let mut queue = self.download_queue.lock();
+            for (path, state) in states {
+                queue.insert(path, state);
+            }
+        }
+        self.download_notify.notify_waiters();
+    }
+
+    /// Downloads a complete file into the local cache and returns its bytes.
+    ///
+    /// The returned bytes come from the primary backend. Returning them directly
+    /// avoids a post-download cache read race where a concurrent invalidation can
+    /// remove the just-written cache entry before the reader consumes it.
+    async fn cache_file(&self, handle: &Handle<'_>) -> Result<Vec<u8>> {
+        let path = handle.path;
         let path_buf = path.to_path_buf();
-        let handle = Handle::new(path);
 
         tracing::debug!(target: "cache", "Caching file {:?}", path);
 
@@ -152,6 +219,7 @@ impl CacheBackend {
         // of the in-flight attempt. `enable()` closes the check-then-await race:
         // a notification sent between `enable()` and `await` is stored as a
         // permit, so no waiter is left hanging.
+        let mut force_redownload = false;
         loop {
             let notified = self.download_notify.notified();
             tokio::pin!(notified);
@@ -171,6 +239,7 @@ impl CacheBackend {
                                     "Retrying cached file {:?} after permanent failure expiry",
                                     path);
                                 queue.insert(path_buf.clone(), DownloadState::Downloading(1));
+                                force_redownload = true;
                                 (true, None)
                             } else {
                                 (false, Some(msg.clone()))
@@ -210,38 +279,70 @@ impl CacheBackend {
             break;
         }
 
-        // After claiming, check if another caller completed the download while
-        // we were waiting to claim.
-        if self.cache.path_exists(path).await {
+        if force_redownload
+            && let Err(e) = self.cache.remove(path).await
+            && !is_not_found(&e)
+        {
+            tracing::warn!(target: "cache",
+                    "Failed to remove stale cache entry {:?} before retry, keeping cache unavailable: {}",
+                    path, e);
             let mut queue = self.download_queue.lock();
-            queue.remove(&path_buf);
+            queue.insert(
+                path_buf.clone(),
+                DownloadState::Failed(
+                    format!(
+                        "stale cache entry {:?} could not be removed before retry: {}",
+                        path, e
+                    ),
+                    Instant::now(),
+                    MAX_CACHE_RETRIES,
+                ),
+            );
+            drop(queue);
             self.download_notify.notify_waiters();
-            return Ok(());
+            return Err(e);
         }
 
-        let result: Result<()> = async {
-            let data = self.backend.read(&handle, 0, 0).await?;
+        // After claiming, check if another caller completed the download while
+        // we were waiting to claim. Serve from cache when available; if the cache
+        // read fails or content is invalid, fall through and re-download so
+        // poisoned/partial entries are self-healed.
+        let backend_handle = Handle::new(path);
 
-            if let Some(parent) = path.parent() {
-                self.cache.create_dir(parent).await?;
+        // After claiming, check if another caller completed the download while
+        // we were waiting to claim. Serve from cache when available; if the cache
+        // read fails or content is invalid, fall through and re-download so
+        // poisoned/partial entries are self-healed.
+        if self.cache.path_exists(path).await {
+            match self.cache.read(&backend_handle, 0, 0).await {
+                Ok(data) => match Self::verify_cached_data(handle, &data) {
+                    Ok(_) => {
+                        let mut queue = self.download_queue.lock();
+                        queue.remove(&path_buf);
+                        drop(queue);
+                        self.download_notify.notify_waiters();
+                        return Ok(data);
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "cache",
+                            "Invalid existing cache entry {:?}, re-downloading: {}",
+                            path, e);
+                        let _ = self.cache.remove(path).await;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(target: "cache",
+                        "Failed to read existing cache entry {:?}, re-downloading: {}",
+                        path, e);
+                    let _ = self.cache.remove(path).await;
+                }
             }
-            self.cache
-                .write(&handle, WriteContents::Owned(data))
-                .await?;
-
-            Ok(())
         }
-        .await;
 
-        let mut queue = self.download_queue.lock();
-
-        match &result {
-            Ok(_) => {
-                tracing::debug!(target: "cache", "File {:?} cached successfully", path);
-                queue.remove(&path_buf);
-            }
+        let data = match self.backend.read(&backend_handle, 0, 0).await {
+            Ok(data) => data,
             Err(e) => {
-                // Preserve the attempt count from the Downloading state.
+                let mut queue = self.download_queue.lock();
                 let attempts = queue
                     .get(&path_buf)
                     .and_then(|s| match s {
@@ -253,15 +354,71 @@ impl CacheBackend {
                     "Failed to cache file {:?} (attempt {}/{}): {}",
                     path, attempts, MAX_CACHE_RETRIES, e);
                 queue.insert(
-                    path_buf,
+                    path_buf.clone(),
                     DownloadState::Failed(e.to_string(), Instant::now(), attempts),
                 );
+                drop(queue);
+                self.download_notify.notify_waiters();
+                return Err(e);
             }
+        };
+
+        if let Err(e) = Self::verify_cached_data(handle, &data) {
+            let mut queue = self.download_queue.lock();
+            let attempts = queue
+                .get(&path_buf)
+                .and_then(|s| match s {
+                    DownloadState::Downloading(n) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            if is_integrity(&e) {
+                tracing::error!(target: "cache",
+                    "Backend data for {:?} failed content verification (attempt {}/{}): {}",
+                    path, attempts, MAX_CACHE_RETRIES, e);
+            } else {
+                tracing::warn!(target: "cache",
+                    "Downloaded data for {:?} failed content verification (attempt {}/{}): {}",
+                    path, attempts, MAX_CACHE_RETRIES, e);
+            }
+            queue.insert(
+                path_buf.clone(),
+                DownloadState::Failed(e.to_string(), Instant::now(), attempts),
+            );
+            drop(queue);
+            self.download_notify.notify_waiters();
+            return Err(e);
         }
-        drop(queue);
+
+        let cache_write_result: Result<()> = async {
+            if let Some(parent) = path.parent() {
+                self.cache.create_dir(parent).await?;
+            }
+            self.cache
+                .write(handle, WriteContents::Borrowed(data.as_ref()))
+                .await?;
+            Ok(())
+        }
+        .await;
+
+        {
+            let mut queue = self.download_queue.lock();
+            queue.remove(&path_buf);
+        }
         self.download_notify.notify_waiters();
 
-        result
+        match cache_write_result {
+            Ok(_) => {
+                tracing::debug!(target: "cache", "File {:?} cached successfully", path);
+            }
+            Err(e) => {
+                tracing::warn!(target: "cache",
+                    "Downloaded {:?} but failed to write cache entry; serving from backend data: {}",
+                    path, e);
+            }
+        }
+
+        Ok(data)
     }
 }
 
@@ -303,17 +460,159 @@ impl StorageBackend for CacheBackend {
             return self.backend.read(handle, offset, length).await;
         }
 
-        // Try reading from the cache.
-        match self.cache.read(handle, offset, length).await {
-            Ok(data) => {
-                tracing::trace!(target: "cache", "Cache HIT: {:?}", handle.path);
-                Ok(data)
-            } // Cache Hit
-            Err(_) => {
-                tracing::debug!(target: "cache", "Cache MISS: {:?}", handle.path);
-                // Cache Miss: Cache the file and read again from cache.
-                self.cache_file(handle.path).await?;
-                self.cache.read(handle, offset, length).await
+        loop {
+            let notified = self.download_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let queue_state = {
+                let queue = self.download_queue.lock();
+                queue.get(handle.path).cloned()
+            };
+
+            match queue_state {
+                Some(DownloadState::Removing) => {
+                    notified.await;
+                    continue;
+                }
+                Some(DownloadState::Failed(msg, since, attempts))
+                    if attempts >= MAX_CACHE_RETRIES && since.elapsed() < FAILED_EXPIRY =>
+                {
+                    tracing::warn!(target: "cache",
+                        "Cache unavailable for {:?}, reading from backend: {}",
+                        handle.path, msg);
+                    return self.backend.read(handle, offset, length).await;
+                }
+                Some(DownloadState::Failed(msg, since, attempts))
+                    if attempts >= MAX_CACHE_RETRIES =>
+                {
+                    // Expired permanent/stale failure: try to remove any suspect
+                    // cache entry before allowing normal read/populate flow.
+                    match self.cache.remove(handle.path).await {
+                        Ok(_) => {}
+                        Err(e) if is_not_found(&e) => {}
+                        Err(e) => {
+                            tracing::warn!(target: "cache",
+                                "Cache unavailable for {:?}, stale entry cannot be removed: {}",
+                                handle.path, e);
+                            {
+                                let mut queue = self.download_queue.lock();
+                                queue.insert(
+                                    handle.path.to_path_buf(),
+                                    DownloadState::Failed(msg, since, attempts),
+                                );
+                            }
+                            self.download_notify.notify_waiters();
+                            return self.backend.read(handle, offset, length).await;
+                        }
+                    }
+                    {
+                        let mut queue = self.download_queue.lock();
+                        if matches!(
+                            queue.get(handle.path),
+                            Some(DownloadState::Failed(_, _, a)) if *a >= MAX_CACHE_RETRIES
+                        ) {
+                            queue.remove(handle.path);
+                        }
+                    }
+                    self.download_notify.notify_waiters();
+                    continue;
+                }
+                _ => {}
+            }
+
+            match self.cache.read(handle, offset, length).await {
+                Ok(data) => {
+                    let verify_result = if offset == 0 && length == 0 {
+                        Self::verify_cached_data(handle, &data)
+                    } else {
+                        self.cache
+                            .read(&Handle::new(handle.path), 0, 0)
+                            .await
+                            .and_then(|full| Self::verify_cached_data(handle, &full))
+                    };
+
+                    match verify_result {
+                        Ok(_) => {
+                            tracing::trace!(target: "cache", "Cache HIT: {:?}", handle.path);
+                            return Ok(data);
+                        }
+                        Err(e) => {
+                            if is_integrity(&e) {
+                                tracing::warn!(target: "cache",
+                                    "Invalid cache entry {:?}, invalidating and reading from backend: {}",
+                                    handle.path, e);
+                            } else {
+                                tracing::warn!(target: "cache",
+                                    "Cache entry verification failed for {:?}, invalidating and reading from backend: {}",
+                                    handle.path, e);
+                            }
+                            if let Err(remove_err) = self.cache.remove(handle.path).await
+                                && !is_not_found(&remove_err)
+                            {
+                                tracing::warn!(target: "cache",
+                                    "Failed to invalidate invalid cache entry {:?}: {}",
+                                    handle.path, remove_err);
+                            }
+                            return self
+                                .read_verified_from_backend(handle, offset, length)
+                                .await;
+                        }
+                    }
+                }
+                Err(e) if is_not_found(&e) => {
+                    tracing::debug!(target: "cache", "Cache MISS: {:?}", handle.path);
+                    match self.cache_file(handle).await {
+                        Ok(data) => return Ok(Self::slice_cached_data(&data, offset, length)),
+                        Err(cache_err) => {
+                            if is_integrity(&cache_err) {
+                                tracing::warn!(target: "cache",
+                                    "Cached/backend data integrity check failed for {:?}: {}",
+                                    handle.path, cache_err);
+                                return self
+                                    .read_verified_from_backend(handle, offset, length)
+                                    .await;
+                            }
+                            tracing::warn!(target: "cache",
+                                "Cache populate failed for {:?}, reading from backend: {}",
+                                handle.path, cache_err);
+                            return self
+                                .read_verified_from_backend(handle, offset, length)
+                                .await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "cache",
+                        "Failed to read cache entry {:?}, invalidating and re-downloading: {}",
+                        handle.path, e);
+                    if let Err(remove_err) = self.cache.remove(handle.path).await
+                        && !is_not_found(&remove_err)
+                    {
+                        tracing::warn!(target: "cache",
+                            "Failed to invalidate unreadable cache entry {:?}, reading from backend: {}",
+                            handle.path, remove_err);
+                        return self
+                            .read_verified_from_backend(handle, offset, length)
+                            .await;
+                    }
+                    match self.cache_file(handle).await {
+                        Ok(data) => return Ok(Self::slice_cached_data(&data, offset, length)),
+                        Err(cache_err) => {
+                            if is_integrity(&cache_err) {
+                                return self
+                                    .read_verified_from_backend(handle, offset, length)
+                                    .await;
+                            }
+                            tracing::warn!(target: "cache",
+                                "Cache re-download failed for {:?}, reading from backend: {}",
+                                handle.path, cache_err);
+                            return self
+                                .read_verified_from_backend(handle, offset, length)
+                                .await;
+                        }
+                    }
+                }
             }
         }
     }
@@ -326,11 +625,54 @@ impl StorageBackend for CacheBackend {
                 .write(handle, WriteContents::Borrowed(contents.as_ref()))
                 .await?;
 
-            // Then move ownership to the cache write
-            if let Some(parent) = handle.path.parent() {
-                self.cache.create_dir(parent).await?;
+            // Then move ownership to the cache write. Cache write failures are not
+            // fatal: the backend already has the authoritative copy. If the cache
+            // cannot be updated, invalidate it so stale bytes are never served.
+            let cache_write_result: Result<()> = async {
+                if let Some(parent) = handle.path.parent() {
+                    self.cache.create_dir(parent).await?;
+                }
+                self.cache.write(handle, contents).await
             }
-            self.cache.write(handle, contents).await?;
+            .await;
+
+            if let Err(e) = cache_write_result {
+                tracing::warn!(target: "cache",
+                    "Failed to write cache entry {:?}, invalidating stale cache: {}",
+                    handle.path, e);
+                match self.cache.remove(handle.path).await {
+                    Ok(_) => {}
+                    Err(remove_err) if is_not_found(&remove_err) => {}
+                    Err(remove_err) => {
+                        tracing::warn!(target: "cache",
+                            "Failed to invalidate stale cache entry {:?} after write failure: {}",
+                            handle.path, remove_err);
+                        let mut queue = self.download_queue.lock();
+                        if matches!(
+                            queue.get(handle.path),
+                            Some(DownloadState::Downloading(_)) | Some(DownloadState::Removing)
+                        ) {
+                            tracing::warn!(target: "cache",
+                                "Cache entry {:?} has an active owner; skipping stale-failure marker after write invalidation failure",
+                                handle.path);
+                        } else {
+                            queue.insert(
+                                handle.path.to_path_buf(),
+                                DownloadState::Failed(
+                                    format!(
+                                        "stale cache invalidation failed after write failure: {}",
+                                        remove_err
+                                    ),
+                                    Instant::now(),
+                                    MAX_CACHE_RETRIES,
+                                ),
+                            );
+                            drop(queue);
+                            self.download_notify.notify_waiters();
+                        }
+                    }
+                }
+            }
         } else {
             // No caching, just pass the data through
             self.backend.write(handle, contents).await?;
@@ -345,23 +687,77 @@ impl StorageBackend for CacheBackend {
         // Claim both paths so readers cannot repopulate the cache mid-rename.
         self.claim_paths_for_removal(&paths).await;
 
+        let mut invalidation_failures: Vec<(PathBuf, String)> = Vec::new();
         let result: Result<()> = async {
             self.backend.rename(from, to).await?;
 
             // Invalidate both entries: either side may hold stale bytes.
             for path in paths {
-                if let Err(e) = self.cache.remove(path).await
-                    && !is_not_found(&e)
-                {
-                    tracing::warn!(target: "cache",
-                        "Failed to invalidate cache entry {:?} after rename: {}", path, e);
+                match self.cache.remove(path).await {
+                    Ok(_) => {}
+                    Err(e) if is_not_found(&e) => {}
+                    Err(e) => {
+                        tracing::warn!(target: "cache",
+                            "Failed to invalidate cache entry {:?} after rename: {}", path, e);
+                        invalidation_failures.push(((*path).to_path_buf(), e.to_string()));
+                    }
                 }
             }
-            Ok(())
+
+            if invalidation_failures.is_empty() {
+                Ok(())
+            } else {
+                let details = invalidation_failures
+                    .iter()
+                    .map(|(path, err)| format!("{:?}: {}", path, err))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::warn!(target: "cache",
+                    "Backend renamed {:?} -> {:?}, but stale cache invalidation failed: {}",
+                    from, to, details);
+                Ok(())
+            }
         }
         .await;
 
-        self.release_paths(&paths);
+        if invalidation_failures.is_empty() {
+            self.release_paths(&paths);
+        } else {
+            // Paths whose cache invalidation failed must stay blocked: serving them
+            // could return stale bytes after the backend rename succeeded. Reads
+            // will fall back to the backend and warn.
+            let states = invalidation_failures
+                .into_iter()
+                .map(|(path, err)| {
+                    (
+                        path,
+                        DownloadState::Failed(
+                            format!(
+                                "stale cache invalidation failed after rename {:?} -> {:?}: {}",
+                                from, to, err
+                            ),
+                            Instant::now(),
+                            MAX_CACHE_RETRIES,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            self.release_paths_with_state(states);
+
+            // Paths invalidated successfully no longer have cache files; clear their
+            // Removing claim so readers can re-download.
+            {
+                let mut queue = self.download_queue.lock();
+                for path in paths {
+                    let path: &Path = path;
+                    if matches!(queue.get(path), Some(DownloadState::Removing)) {
+                        queue.remove(path);
+                    }
+                }
+            }
+            self.download_notify.notify_waiters();
+        }
+
         result
     }
 
@@ -376,14 +772,39 @@ impl StorageBackend for CacheBackend {
         let paths = [file_path];
         self.claim_paths_for_removal(&paths).await;
 
+        let mut cache_remove_failed: Option<String> = None;
         let result: Result<()> = async {
-            self.cache.remove(file_path).await?;
+            if let Err(e) = self.cache.remove(file_path).await
+                && !is_not_found(&e)
+            {
+                tracing::warn!(target: "cache",
+                    "Failed to remove cache entry {:?}, continuing with backend remove: {}",
+                    file_path, e);
+                cache_remove_failed = Some(e.to_string());
+            }
             self.backend.remove(file_path).await?;
             Ok(())
         }
         .await;
 
-        self.release_paths(&paths);
+        match (&result, cache_remove_failed) {
+            (Ok(_), Some(err)) => {
+                // Backend object is gone; keep cache unavailable so stale bytes
+                // cannot be served if the local cache file could not be deleted.
+                self.release_paths_with_state(vec![(
+                    file_path.to_path_buf(),
+                    DownloadState::Failed(
+                        format!(
+                            "stale cache entry {:?} could not be removed after backend delete: {}",
+                            file_path, err
+                        ),
+                        Instant::now(),
+                        MAX_CACHE_RETRIES,
+                    ),
+                )]);
+            }
+            _ => self.release_paths(&paths),
+        }
 
         result
     }
@@ -487,9 +908,8 @@ mod tests {
             }),
         };
 
-        // First read fails and records the failure.
+        // Backend read fails; cache should warn/fall back, so backend error propagates.
         assert!(cache.read(&handle, 0, 0).await.is_err());
-        // Subsequent reads fail fast without re-downloading (no retry storm).
         for _ in 0..3 {
             assert!(cache.read(&handle, 0, 0).await.is_err());
         }
@@ -500,12 +920,11 @@ mod tests {
             .filter(|e| matches!(e.op, BackendOp::Read { .. }))
             .count();
         assert_eq!(
-            read_ops, 1,
-            "failed downloads must not be retried, got {read_ops} backend reads"
+            read_ops, 5,
+            "cache failures should not block backend reads; got {read_ops} backend reads"
         );
 
-        // Clearing the failure (e.g. via remove) allows caching again.
-        cache.remove(Path::new("failing_file")).await?;
+        // Once backend recovers, reads succeed.
         mock.clear_hooks();
         mock.put_file("failing_file", b"data".to_vec());
         assert!(cache.read(&handle, 0, 0).await.is_ok());
@@ -613,6 +1032,316 @@ mod tests {
         cache.rename(Path::new("tmp"), Path::new("to")).await?;
         assert!(!cache.cache.path_exists(Path::new("to")).await);
         assert_eq!(cache.read(&handle, 0, 0).await?, b"repaired destination");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rename_cache_invalidation_failure_falls_back_to_backend() -> Result<()> {
+        let mock = Arc::new(MockBackend::new());
+        mock.put_file("to", b"old destination".to_vec());
+        mock.put_file("tmp", b"repaired destination".to_vec());
+
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Arc::new(CacheBackend::new(
+            temp_dir.path().to_path_buf(),
+            mock.clone(),
+        ));
+        let handle = Handle {
+            path: Path::new("to"),
+            hint: Some(StorageHint {
+                file_type: ContentIdType::Snapshot,
+                is_metadata: true,
+            }),
+        };
+
+        assert_eq!(cache.read(&handle, 0, 0).await?, b"old destination");
+
+        // Make cache invalidation fail for the destination after backend rename succeeds.
+        // Removing an entry requires write permission on the cache root.
+        #[cfg(unix)]
+        let cache_root = temp_dir.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_root, std::fs::Permissions::from_mode(0o555))?;
+        }
+
+        cache
+            .rename(Path::new("tmp"), Path::new("to"))
+            .await
+            .expect("rename should not fail due to cache invalidation");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_root, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        // The backend already renamed; cache must not serve stale bytes.
+        let data = cache.read(&handle, 0, 0).await?;
+        assert_eq!(data, b"repaired destination");
+
+        // Recovery: clear failure state and remove the poisoned cache entry, then
+        // the read should self-heal from backend/cache normally.
+        {
+            let mut queue = cache.download_queue.lock();
+            queue.remove(Path::new("to"));
+        }
+        let stale_cache_path = temp_dir.path().join("to");
+        if stale_cache_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&stale_cache_path) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o644);
+                    let _ = std::fs::set_permissions(&stale_cache_path, perms);
+                }
+            }
+            let _ = std::fs::remove_file(&stale_cache_path);
+        }
+        assert_eq!(cache.read(&handle, 0, 0).await?, b"repaired destination");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unreadable_cache_entry_is_self_healed() -> Result<()> {
+        let mock = Arc::new(MockBackend::new());
+        mock.put_file("corrupt", b"good data".to_vec());
+
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Arc::new(CacheBackend::new(
+            temp_dir.path().to_path_buf(),
+            mock.clone(),
+        ));
+        let handle = Handle {
+            path: Path::new("corrupt"),
+            hint: Some(StorageHint {
+                file_type: ContentIdType::Snapshot,
+                is_metadata: true,
+            }),
+        };
+
+        assert_eq!(cache.read(&handle, 0, 0).await?, b"good data");
+
+        // Make the cached file unreadable. Cache files are readonly; chmod first.
+        let cache_path = temp_dir.path().join("corrupt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o000))?;
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows, permission-based unreadability is unreliable in CI.
+            // Replacing the file with a directory makes reads fail deterministically.
+            let mut perms = std::fs::metadata(&cache_path)?.permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&cache_path, perms)?;
+            std::fs::remove_file(&cache_path)?;
+            std::fs::create_dir(&cache_path)?;
+        }
+
+        let data = cache.read(&handle, 0, 0).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Best-effort cleanup so tempdir drop works on all platforms.
+            let _ = std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o644));
+        }
+        #[cfg(not(unix))]
+        {
+            if cache_path.is_dir() {
+                let _ = std::fs::remove_dir(&cache_path);
+            } else if cache_path.exists() {
+                let mut perms = std::fs::metadata(&cache_path)
+                    .map(|m| m.permissions())
+                    .unwrap_or_else(|_| std::fs::metadata(temp_dir.path()).unwrap().permissions());
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&cache_path, perms);
+                let _ = std::fs::remove_file(&cache_path);
+            }
+        }
+        assert_eq!(data, b"good data");
+
+        let read_ops = mock
+            .history()
+            .iter()
+            .filter(|e| matches!(e.op, BackendOp::Read { .. }))
+            .count();
+        assert_eq!(
+            read_ops, 2,
+            "unreadable cache entry should trigger a re-download"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_content_id_mismatch_in_cache_is_self_healed() -> Result<()> {
+        let mock = Arc::new(MockBackend::new());
+        let good = b"good data";
+        let id = ID::from_content(good);
+        let name = id.to_hex();
+        mock.put_file(name.clone(), good.to_vec());
+
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Arc::new(CacheBackend::new(
+            temp_dir.path().to_path_buf(),
+            mock.clone(),
+        ));
+        let handle = Handle {
+            path: Path::new(&name),
+            hint: Some(StorageHint {
+                file_type: ContentIdType::Snapshot,
+                is_metadata: true,
+            }),
+        };
+
+        assert_eq!(cache.read(&handle, 0, 0).await?, good);
+
+        let cache_path = temp_dir.path().join(&name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&cache_path)?.permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&cache_path, perms)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&cache_path)?.permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&cache_path, perms)?;
+        }
+        std::fs::write(&cache_path, b"tampered data")?;
+
+        let data = cache.read(&handle, 0, 0).await?;
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = std::fs::metadata(&cache_path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&cache_path, perms);
+            }
+        }
+        assert_eq!(data, good);
+
+        let read_ops = mock
+            .history()
+            .iter()
+            .filter(|e| matches!(e.op, BackendOp::Read { .. }))
+            .count();
+        assert_eq!(read_ops, 2, "content mismatch should trigger a re-download");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_backend_content_id_mismatch_is_fatal() -> Result<()> {
+        let good = b"good data";
+        let id = ID::from_content(good);
+        let name = id.to_hex();
+        let bad = b"tampered backend data".to_vec();
+
+        let mock = Arc::new(MockBackend::new());
+        mock.put_file(name.clone(), bad);
+
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Arc::new(CacheBackend::new(
+            temp_dir.path().to_path_buf(),
+            mock.clone(),
+        ));
+        let handle = Handle {
+            path: Path::new(&name),
+            hint: Some(StorageHint {
+                file_type: ContentIdType::Snapshot,
+                is_metadata: true,
+            }),
+        };
+
+        let err = cache
+            .read(&handle, 0, 0)
+            .await
+            .expect_err("backend integrity mismatch must be fatal");
+        assert!(matches!(err, MapacheError::Integrity(_)));
+        assert!(!cache.cache.path_exists(Path::new(&name)).await);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cache_miss_returns_downloaded_data_after_invalidation() -> Result<()> {
+        let mock = Arc::new(MockBackend::new());
+        mock.put_file("racy_read", b"fresh data".to_vec());
+        mock.add_hook(Arc::new(|op| match op {
+            BackendOp::Read { path, .. } if path == Path::new("racy_read") => MockEffect {
+                delay: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+            _ => MockEffect::default(),
+        }));
+
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Arc::new(CacheBackend::new(
+            temp_dir.path().to_path_buf(),
+            mock.clone(),
+        ));
+        let _handle = Handle {
+            path: Path::new("racy_read"),
+            hint: Some(StorageHint {
+                file_type: ContentIdType::Snapshot,
+                is_metadata: true,
+            }),
+        };
+
+        let reader = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .read(
+                        &Handle {
+                            path: Path::new("racy_read"),
+                            hint: Some(StorageHint {
+                                file_type: ContentIdType::Snapshot,
+                                is_metadata: true,
+                            }),
+                        },
+                        0,
+                        0,
+                    )
+                    .await
+            })
+        };
+
+        // Wait until the reader has claimed the download.
+        let downloading = async {
+            loop {
+                if matches!(
+                    cache.download_queue.lock().get(Path::new("racy_read")),
+                    Some(DownloadState::Downloading(_))
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), downloading)
+            .await
+            .expect("reader did not start downloading");
+
+        // Simulate a concurrent invalidation/removal that deletes the just-written
+        // cache file before the reader serves bytes. The reader must still return
+        // the data it downloaded.
+        let _ = cache.cache.remove(Path::new("racy_read")).await;
+
+        let data = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("reader hung")
+            .expect("reader task panicked")?;
+        assert_eq!(data, b"fresh data");
 
         Ok(())
     }

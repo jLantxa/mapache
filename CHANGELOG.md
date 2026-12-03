@@ -29,11 +29,6 @@
   config. An explicit `--parent` on the command line still takes precedence.
 - `mapache key delete` accepts `-y` as a short form of `--yes`.
 
-### Documentation
-
-- Refreshed the manual's environment variable and global option tables, the
-  `config info`/`show` reference, and the `cargo install` version example.
-
 ## v0.9.0 (2026-11-30)
 
 ### Added

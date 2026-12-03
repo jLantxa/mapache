@@ -158,21 +158,40 @@ fn render_success(
     let enc_meta_str = utils::format_size_binary(summary.meta_encoded_bytes, 3);
     let raw_total_str = utils::format_size_binary(summary.total_raw_bytes, 3);
     let enc_total_str = utils::format_size_binary(summary.total_encoded_bytes, 3);
+    let ratio_data_str = utils::format_ratio(summary.raw_bytes, summary.encoded_bytes);
+    let ratio_meta_str = utils::format_ratio(summary.meta_raw_bytes, summary.meta_encoded_bytes);
+    let ratio_total_str = utils::format_ratio(summary.total_raw_bytes, summary.total_encoded_bytes);
 
-    let max_val_len = raw_data_str
-        .len()
-        .max(enc_data_str.len())
-        .max(raw_meta_str.len())
-        .max(enc_meta_str.len())
-        .max(raw_total_str.len())
-        .max(enc_total_str.len());
-    let data_col_w: u16 = (max_val_len + 2) as u16;
-    let label_w: u16 = 10;
+    // Size every column from both its header and its values, so a narrow
+    // value (e.g. "1 B") can never truncate a longer header such as
+    // "Compressed".
+    let column_width = |header: &str, values: &[&str]| -> u16 {
+        let content_width = values
+            .iter()
+            .map(|value| value.len())
+            .chain(std::iter::once(header.len()))
+            .max()
+            .unwrap_or(header.len());
+        (content_width + 2) as u16
+    };
+
+    let label_w = column_width("", &["Data", "Metadata", "Total"]);
+    let raw_col_w = column_width("Raw", &[&raw_data_str, &raw_meta_str, &raw_total_str]);
+    let enc_col_w = column_width(
+        "Compressed",
+        &[&enc_data_str, &enc_meta_str, &enc_total_str],
+    );
+    let ratio_col_w = column_width(
+        "Ratio",
+        &[&ratio_data_str, &ratio_meta_str, &ratio_total_str],
+    );
+    let ratio_style = Style::default().fg(theme::THEME.subtext_dim);
 
     let data_header = Row::new([
         Cell::from(""),
         Cell::from("Raw").style(Style::default().fg(theme::THEME.yellow).bold()),
         Cell::from("Compressed").style(Style::default().fg(theme::THEME.green).bold()),
+        Cell::from("Ratio").style(ratio_style.bold()),
     ]);
 
     let data_rows = [
@@ -180,16 +199,19 @@ fn render_success(
             Cell::from("Data").style(Style::default().bold()),
             Cell::from(raw_data_str).style(Style::default().fg(theme::THEME.yellow)),
             Cell::from(enc_data_str).style(Style::default().fg(theme::THEME.green)),
+            Cell::from(ratio_data_str).style(ratio_style),
         ]),
         Row::new([
             Cell::from("Metadata").style(Style::default().bold()),
             Cell::from(raw_meta_str).style(Style::default().fg(theme::THEME.yellow)),
             Cell::from(enc_meta_str).style(Style::default().fg(theme::THEME.green)),
+            Cell::from(ratio_meta_str).style(ratio_style),
         ]),
         Row::new([
             Cell::from("Total").style(Style::default().bold()),
             Cell::from(raw_total_str).style(Style::default().fg(theme::THEME.yellow).bold()),
             Cell::from(enc_total_str).style(Style::default().fg(theme::THEME.green).bold()),
+            Cell::from(ratio_total_str).style(ratio_style.bold()),
         ]),
     ];
 
@@ -197,8 +219,9 @@ fn render_success(
         std::iter::once(data_header).chain(data_rows),
         [
             Constraint::Length(label_w),
-            Constraint::Length(data_col_w),
-            Constraint::Length(data_col_w),
+            Constraint::Length(raw_col_w),
+            Constraint::Length(enc_col_w),
+            Constraint::Length(ratio_col_w),
         ],
     )
     .block(theme::block(if dry_run {
@@ -283,5 +306,31 @@ mod tests {
         });
 
         assert!(text.contains("skipped 3 items"));
+    }
+
+    #[test]
+    fn summary_shows_compression_ratios() {
+        let result = Some(SummaryResult::Success {
+            summary: Box::new(SnapshotSummary {
+                raw_bytes: 300,
+                encoded_bytes: 100,
+                meta_raw_bytes: 50,
+                meta_encoded_bytes: 25,
+                total_raw_bytes: 350,
+                total_encoded_bytes: 125,
+                ..Default::default()
+            }),
+            snapshot_id: ID::default(),
+            duration: std::time::Duration::ZERO,
+        });
+        let text = test_support::render_text(100, 30, |frame| {
+            render_summary(frame, &result, false);
+        });
+
+        assert!(text.contains("Compressed"));
+        assert!(text.contains("Ratio"));
+        assert!(text.contains("3.0x"));
+        assert!(text.contains("2.0x"));
+        assert!(text.contains("2.8x"));
     }
 }

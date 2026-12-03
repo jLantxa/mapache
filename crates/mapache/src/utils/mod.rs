@@ -192,6 +192,16 @@ where
     }
 }
 
+/// Formats the raw-to-encoded ratio (for example `3.3x`), or `-` when the
+/// encoded size is zero.
+pub(crate) fn format_ratio(raw: u64, encoded: u64) -> String {
+    if encoded == 0 {
+        "-".to_string()
+    } else {
+        format!("{:.1}x", raw as f64 / encoded as f64)
+    }
+}
+
 /// Converts a byte slice to its hexadecimal string representation.
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -737,6 +747,13 @@ mod tests {
         assert_eq!(format_count(1, "thing", "things"), "1 thing");
         assert_eq!(format_count(2, "thing", "things"), "2 things");
         assert_eq!(format_count(500, "thing", "things"), "500 things");
+    }
+
+    #[test]
+    fn test_format_ratio() {
+        assert_eq!(format_ratio(300, 100), "3.0x");
+        assert_eq!(format_ratio(50, 25), "2.0x");
+        assert_eq!(format_ratio(10, 0), "-");
     }
 
     #[test]

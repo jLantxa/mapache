@@ -7,6 +7,14 @@
 - `mapache verify --sample` accepts both bare percentages (`10`) and percentages
   with a `%` suffix (`10%`), matching other percentage options.
 
+### Changed
+
+- `mapache snapshot` prints a more compact summary: the snapshot ID heads the
+  block, the change and added-size tables drop their horizontal rules, a
+  dedicated Ratio column shows the raw-to-stored ratio, and the separate
+  result line now includes the processed item and skipped counts. The TUI
+  snapshot summary shows the same ratio column.
+
 ### Fixed
 
 - Cache read/write/invalidation errors no longer abort commands. Cache misses,

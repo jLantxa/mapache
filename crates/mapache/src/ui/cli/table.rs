@@ -19,6 +19,7 @@ pub struct Table {
     column_widths: Vec<usize>,
     column_alignments: Vec<Alignment>,
     padding: usize,
+    show_rules: bool,
 }
 
 impl Default for Table {
@@ -36,6 +37,7 @@ impl Table {
             column_widths: Vec::new(),
             column_alignments: Vec::new(),
             padding: 1,
+            show_rules: true,
         }
     }
 
@@ -48,6 +50,7 @@ impl Table {
             column_widths: vec![0; num_alignments],
             column_alignments: alignments,
             padding: 1,
+            show_rules: true,
         }
     }
 
@@ -80,6 +83,12 @@ impl Table {
     pub fn set_padding(&mut self, padding: usize) {
         self.padding = padding;
         self.calculate_column_widths();
+    }
+
+    /// Enables or disables the horizontal rule lines (top, header, separators
+    /// and bottom). Rules are enabled by default.
+    pub fn set_show_rules(&mut self, show: bool) {
+        self.show_rules = show;
     }
 
     /// Sets the column alignments for all columns.
@@ -149,8 +158,9 @@ impl Table {
     /// Renders the table to a String.
     pub fn render(&self) -> String {
         let mut output = String::new();
+        let has_content = !self.headers.is_empty() || !self.data.is_empty();
 
-        if !self.headers.is_empty() || !self.data.is_empty() {
+        if self.show_rules && has_content {
             output.push_str(&self.draw_horizontal_line());
         }
 
@@ -177,14 +187,18 @@ impl Table {
                 }
             }
             output.push('\n');
-            output.push_str(&self.draw_horizontal_line());
+            if self.show_rules {
+                output.push_str(&self.draw_horizontal_line());
+            }
         }
 
         // Data rows
         for row in &self.data {
             match row {
                 Row::Separator => {
-                    output.push_str(&self.draw_horizontal_line());
+                    if self.show_rules {
+                        output.push_str(&self.draw_horizontal_line());
+                    }
                 }
                 Row::Values(items) => {
                     for (i, cell) in items.iter().enumerate() {
@@ -234,7 +248,7 @@ impl Table {
             }
         }
 
-        if !self.data.is_empty() || !self.headers.is_empty() {
+        if self.show_rules && has_content {
             output.push_str(&self.draw_horizontal_line());
         }
 
@@ -321,5 +335,18 @@ mod tests {
     fn test_render_empty_table() {
         let table = Table::new();
         assert_eq!(table.render(), "");
+    }
+
+    #[test]
+    fn test_render_without_rules() {
+        let mut table = Table::new();
+        table.set_show_rules(false);
+        table.set_headers(vec!["Name".to_string(), "Value".to_string()]);
+        table.add_row(vec!["Files".to_string(), "3".to_string()]);
+
+        let rendered = table.render();
+        assert!(!rendered.contains("---"));
+        assert!(rendered.contains("Name"));
+        assert!(rendered.contains("Files"));
     }
 }

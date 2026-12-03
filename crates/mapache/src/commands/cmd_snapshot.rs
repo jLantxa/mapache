@@ -543,12 +543,24 @@ pub async fn run(
                     } else {
                         ui::cli::log!("");
                         show_cli_summary(completion, args.dry_run);
+
+                        // Command result, kept as a separate final line.
                         let prefix = super::dry_run_prefix(args.dry_run);
+                        let skipped_suffix = if completion.summary.skipped_items > 0 {
+                            format!(
+                                " ({} skipped)",
+                                completion.summary.skipped_items.to_string().bold().yellow()
+                            )
+                        } else {
+                            String::new()
+                        };
                         ui::cli::log!(
-                            "{}Processed {} in {}",
+                            "{}Processed {} items / {} in {}{}",
                             prefix,
+                            completion.summary.processed_items_count.to_string().bold(),
                             utils::format_size_binary(completion.summary.processed_bytes, 3).cyan(),
                             utils::pretty_print_duration(completion.duration).cyan(),
+                            skipped_suffix
                         );
                     }
                 }
@@ -926,7 +938,18 @@ fn show_cli_summary(completion: &SnapshotCompletion, dry_run: bool) {
     let summary = &completion.summary;
     let snapshot_id = &completion.snapshot_id;
 
-    ui::cli::log!("{}", "Changes since parent snapshot:".bold());
+    let title = if dry_run {
+        "Snapshot (dry run)".bold().purple().to_string()
+    } else {
+        format!(
+            "Snapshot {}",
+            snapshot_id
+                .to_short_hex(common::defaults::SHORT_SNAPSHOT_ID_LEN)
+                .bold()
+                .green()
+        )
+    };
+    ui::cli::log!("{title}");
 
     let mut table = Table::new_with_alignments(vec![
         Alignment::Left,
@@ -935,8 +958,11 @@ fn show_cli_summary(completion: &SnapshotCompletion, dry_run: bool) {
         Alignment::Right,
         Alignment::Right,
     ]);
-    table.set_headers(vec![
-        "".to_string(),
+    table.set_show_rules(false);
+    // A normal row (instead of headers) keeps every column aligned to its own
+    // column alignment in this borderless table.
+    table.add_row(vec![
+        "Changes".bold().to_string(),
         "new".bold().green().to_string(),
         "changed".bold().yellow().to_string(),
         "deleted".bold().red().to_string(),
@@ -959,27 +985,22 @@ fn show_cli_summary(completion: &SnapshotCompletion, dry_run: bool) {
     ]);
     ui::cli::log!("{}", table.render());
 
-    if !dry_run {
-        ui::cli::log!(
-            "Created snapshot {}",
-            snapshot_id
-                .to_short_hex(common::defaults::SHORT_SNAPSHOT_ID_LEN)
-                .to_string()
-                .bold()
-                .green()
-        );
-        ui::cli::log!("This snapshot added:");
-    } else {
-        ui::cli::log!("This snapshot would add:");
-    }
-
-    let mut data_table =
-        Table::new_with_alignments(vec![Alignment::Left, Alignment::Right, Alignment::Right]);
-    data_table.set_headers(vec![
-        "".to_string(),
+    let mut data_table = Table::new_with_alignments(vec![
+        Alignment::Left,
+        Alignment::Right,
+        Alignment::Right,
+        Alignment::Right,
+    ]);
+    data_table.set_show_rules(false);
+    data_table.add_row(vec![
+        "Added".bold().to_string(),
         "Raw".bold().yellow().to_string(),
         "Compressed".bold().green().to_string(),
+        "Ratio".bold().to_string(),
     ]);
+
+    let ratio = |raw: u64, encoded: u64| utils::format_ratio(raw, encoded).dimmed().to_string();
+
     data_table.add_row(vec![
         "Data".bold().to_string(),
         utils::format_size_binary(summary.raw_bytes, 3)
@@ -988,6 +1009,7 @@ fn show_cli_summary(completion: &SnapshotCompletion, dry_run: bool) {
         utils::format_size_binary(summary.encoded_bytes, 3)
             .green()
             .to_string(),
+        ratio(summary.raw_bytes, summary.encoded_bytes),
     ]);
     data_table.add_row(vec![
         "Metadata".bold().to_string(),
@@ -997,8 +1019,8 @@ fn show_cli_summary(completion: &SnapshotCompletion, dry_run: bool) {
         utils::format_size_binary(summary.meta_encoded_bytes, 3)
             .green()
             .to_string(),
+        ratio(summary.meta_raw_bytes, summary.meta_encoded_bytes),
     ]);
-    data_table.add_separator();
     data_table.add_row(vec![
         "Total".bold().to_string(),
         utils::format_size_binary(summary.total_raw_bytes, 3)
@@ -1008,6 +1030,9 @@ fn show_cli_summary(completion: &SnapshotCompletion, dry_run: bool) {
         utils::format_size_binary(summary.total_encoded_bytes, 3)
             .bold()
             .green()
+            .to_string(),
+        ratio(summary.total_raw_bytes, summary.total_encoded_bytes)
+            .bold()
             .to_string(),
     ]);
     ui::cli::log!("{}", data_table.render());

@@ -204,12 +204,12 @@ jobs:
   # ── Checks ─────────────────────────────────────────
   #
   # Repeats the fmt/clippy/test checks from the push/PR workflows and adds
-  # cargo-deny, but only when main has new commits. Keep the commands in sync
-  # with main.yaml and test.yaml.
+  # cargo-deny and an MSRV check, but only when main has new commits. Keep the
+  # commands in sync with main.yaml and test.yaml.
   #
   # The build waits for fmt/clippy/test, so a broken revision does not burn
-  # runner minutes on seven targets. cargo-deny is independent: it validates
-  # the dependency graph rather than this revision's code.
+  # runner minutes on seven targets. cargo-deny and MSRV are independent: they
+  # validate the dependency graph rather than this revision's code.
 
   fmt:
     needs: prepare
@@ -282,6 +282,26 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command-arguments: --hide-inclusion-graph
+
+  msrv:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read minimum supported Rust version
+        id: msrv
+        run: |
+          version=$(python3 -c \
+            "import tomllib; print(tomllib.load(open('crates/mapache/Cargo.toml', 'rb'))['package']['rust-version'])")
+          echo "toolchain=${version}" >> "$GITHUB_OUTPUT"
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
+      - uses: swatinem/rust-cache@v2
+      - name: Check on MSRV
+        run: cargo check --locked --all-features -p mapache
 
   # ── Build ──────────────────────────────────────────
   #

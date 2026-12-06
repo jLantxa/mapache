@@ -9,7 +9,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-chunker = { package = "mapache-chunker", path = ".." }
+chunker = { package = "mapache-chunker", version = "0.3.2", path = ".." }
 libfuzzer-sys = "0.4"
 
 [[bin]]

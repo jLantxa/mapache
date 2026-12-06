@@ -35,6 +35,33 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command-arguments: --hide-inclusion-graph
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read minimum supported Rust version
+        id: msrv
+        run: |
+          version=$(python3 -c \
+            "import tomllib; print(tomllib.load(open('crates/mapache/Cargo.toml', 'rb'))['package']['rust-version'])")
+          echo "toolchain=${version}" >> "$GITHUB_OUTPUT"
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
+      - uses: swatinem/rust-cache@v2
+      - name: Check on MSRV
+        run: cargo check --locked --all-features -p mapache
+
   test:
     runs-on: ${{ matrix.os }}
     strategy:

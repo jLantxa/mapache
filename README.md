@@ -96,13 +96,15 @@ that has no build toolchain. Linking details are in
 **Option 2 — Install from crates.io**:
 
 ```bash
-cargo install mapache
+cargo install --locked mapache
 ```
 
 Builds the latest published version from source and links against your
 system's libraries (glibc on Linux, system frameworks on macOS). Requires
 the [Rust toolchain] and a C toolchain, but no other build dependencies.
-Prefer this when you want a specific version (`--version <VERSION>`), rebuild
+`--locked` uses the exact dependency versions shipped with the release; drop
+it to resolve the newest compatible transitive dependencies instead. Prefer
+this when you want a specific version (`--version <VERSION>`), rebuild
 regularly, or prefer to audit and control exactly what the binary links
 against.
 
@@ -115,7 +117,7 @@ against.
 cargo build --release
 
 # Install a local build into your cargo bin path
-cargo install --path crates/mapache
+cargo install --locked --path crates/mapache
 
 # Fully static, self-contained build (Linux/Windows)
 make release-static

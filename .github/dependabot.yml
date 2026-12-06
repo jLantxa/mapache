@@ -1,0 +1,35 @@
+version: 2
+
+# Dependency update policy:
+# - One grouped PR per ecosystem contains every version update (patch, minor,
+#   and major). Merge it once CI is green.
+# - `dependency-type: all` makes Cargo check transitive dependencies too, so
+#   Cargo.lock is refreshed even for crates that are not listed in Cargo.toml.
+# - Security updates are not part of the group; Dependabot opens them
+#   immediately and independently of the weekly schedule.
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "tuesday"
+      time: "09:00"
+      timezone: "CET"
+    allow:
+      - dependency-type: "all"
+    groups:
+      all:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "tuesday"
+      time: "09:00"
+      timezone: "CET"
+    groups:
+      all:
+        patterns:
+          - "*"

@@ -28,6 +28,10 @@ LABEL "Author"="Leuqar"
 # Redeclare build args after FROM so they are in scope for the build stage.
 ARG CARGO_ZIGBUILD_VERSION=0.23.0
 ARG CARGO_XWIN_VERSION=0.23.1
+# Rust compiler pinned so release binaries are reproducible. Bump deliberately
+# (and let CI validate the result); this is independent from the crate's
+# `rust-version` MSRV, which is checked separately in CI.
+ARG RUST_VERSION=1.100.1
 ARG ZIG_VERSION=0.16.0
 # https://ziglang.org/download/index.json (x86_64-linux)
 ARG ZIG_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
@@ -51,7 +55,8 @@ ENV RUSTUP_HOME=/usr/local/rustup \
   HOME=/usr/local/cargo \
   PATH="/usr/local/cargo/bin:${PATH}"
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --default-toolchain "${RUST_VERSION}"
 
 RUN cargo install cargo-xwin --version "=${CARGO_XWIN_VERSION}" && \
   cargo install cargo-zigbuild --version "=${CARGO_ZIGBUILD_VERSION}"

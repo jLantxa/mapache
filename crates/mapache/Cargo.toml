@@ -34,8 +34,9 @@ percent-encoding = "2.3"
 rand = "0.10"
 ratatui = "0.30"
 rayon = "1.12"
-russh = { version = "0.65", default-features = false, features = [
+russh = { version = "0.66", default-features = false, features = [
   "flate2",
+  "hash-sha1",
   "ring",
 ] }
 russh-sftp = "4.0"

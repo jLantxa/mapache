@@ -21,7 +21,7 @@
 # Toolchain versions are pinned below so the image is reproducible. When
 # bumping any versioned argument, update the matching checksum too.
 
-ARG FEDORA_VERSION=44
+ARG FEDORA_VERSION=45
 FROM fedora:${FEDORA_VERSION}
 LABEL "Author"="Leuqar"
 
@@ -43,7 +43,7 @@ ARG MACOSX_SDK_SHA256=beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa21
 
 RUN dnf update -y && \
   dnf install -y \
-  git clang lld llvm nasm cmake unzip xz \
+  git clang lld llvm nasm cmake unzip xz util-linux \
   musl-libc-static musl-gcc && \
   dnf clean all
 
@@ -56,7 +56,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
   PATH="/usr/local/cargo/bin:${PATH}"
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --no-modify-path --default-toolchain "${RUST_VERSION}"
+  | sh -s -- -y --no-modify-path --default-toolchain "${RUST_VERSION}"
 
 RUN cargo install cargo-xwin --version "=${CARGO_XWIN_VERSION}" && \
   cargo install cargo-zigbuild --version "=${CARGO_ZIGBUILD_VERSION}"
@@ -65,17 +65,17 @@ RUN cargo install cargo-xwin --version "=${CARGO_XWIN_VERSION}" && \
 # (so builds don't fetch at runtime).
 ENV XWIN_CACHE_DIR=/opt/cargo-xwin-cache
 RUN mkdir -p "$XWIN_CACHE_DIR" /tmp/xwin-warm && cd /tmp/xwin-warm && \
-    cargo init --name dummy && \
-    RUSTFLAGS="-C target-feature=+crt-static" \
-    cargo xwin build --release --target x86_64-pc-windows-msvc 2>/dev/null || true && \
-    cd / && rm -rf /tmp/xwin-warm
+  cargo init --name dummy && \
+  RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo xwin build --release --target x86_64-pc-windows-msvc 2>/dev/null || true && \
+  cd / && rm -rf /tmp/xwin-warm
 
 # Download macOS SDK (repackaged from official Xcode — SHA256 verified)
 RUN mkdir -p /opt/macosx-sdks && \
-    curl -L "https://github.com/joseluisq/macosx-sdks/releases/download/${MACOSX_SDK_VERSION}/MacOSX${MACOSX_SDK_VERSION}.sdk.tar.xz" -o /tmp/macosx-sdk.tar.xz && \
-    echo "${MACOSX_SDK_SHA256}  /tmp/macosx-sdk.tar.xz" | sha256sum -c && \
-    tar -xJf /tmp/macosx-sdk.tar.xz -C /opt/macosx-sdks && \
-    rm /tmp/macosx-sdk.tar.xz
+  curl -L "https://github.com/joseluisq/macosx-sdks/releases/download/${MACOSX_SDK_VERSION}/MacOSX${MACOSX_SDK_VERSION}.sdk.tar.xz" -o /tmp/macosx-sdk.tar.xz && \
+  echo "${MACOSX_SDK_SHA256}  /tmp/macosx-sdk.tar.xz" | sha256sum -c && \
+  tar -xJf /tmp/macosx-sdk.tar.xz -C /opt/macosx-sdks && \
+  rm /tmp/macosx-sdk.tar.xz
 
 ENV SDKROOT=/opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk
 ENV MACOSX_DEPLOYMENT_TARGET=10.12
@@ -84,30 +84,30 @@ ENV MACOSX_DEPLOYMENT_TARGET=10.12
 # The actual dylib is resolved at runtime via macFUSE on the host —
 # we use -Wl,-undefined,dynamic_lookup so the linker doesn't need it.
 RUN curl -L https://github.com/macfuse/library/archive/refs/heads/master.tar.gz \
-      -o /tmp/library.tar.gz && \
-    tar -xzf /tmp/library.tar.gz -C /opt && \
-    mv /opt/library-master /opt/macfuse-library && \
-    mkdir -p /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/include/fuse && \
-    cp /opt/macfuse-library/include/fuse*.h /opt/macfuse-library/include/cuse*.h /opt/macfuse-library/include/ulockmgr*.h \
-      /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/include/fuse/ && \
-    mkdir -p /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/lib/pkgconfig && \
-    sed "s|@prefix@|/opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk|; \
-         s|@exec_prefix@|\${prefix}|; \
-         s|@libdir@|\${exec_prefix}/usr/lib|; \
-         s|@includedir@|\${prefix}/usr/include|; \
-         s|@VERSION@|2.6.0|; \
-         s|-lfuse|-Wl,-undefined,dynamic_lookup|; \
-         s|-pthread||; \
-         s|@libfuse_libs@||" \
-       /opt/macfuse-library/fuse.pc.in \
-       > /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/lib/pkgconfig/fuse.pc && \
-    rm -rf /tmp/library.tar.gz /opt/macfuse-library
+  -o /tmp/library.tar.gz && \
+  tar -xzf /tmp/library.tar.gz -C /opt && \
+  mv /opt/library-master /opt/macfuse-library && \
+  mkdir -p /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/include/fuse && \
+  cp /opt/macfuse-library/include/fuse*.h /opt/macfuse-library/include/cuse*.h /opt/macfuse-library/include/ulockmgr*.h \
+  /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/include/fuse/ && \
+  mkdir -p /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/lib/pkgconfig && \
+  sed "s|@prefix@|/opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk|; \
+  s|@exec_prefix@|\${prefix}|; \
+  s|@libdir@|\${exec_prefix}/usr/lib|; \
+  s|@includedir@|\${prefix}/usr/include|; \
+  s|@VERSION@|2.6.0|; \
+  s|-lfuse|-Wl,-undefined,dynamic_lookup|; \
+  s|-pthread||; \
+  s|@libfuse_libs@||" \
+  /opt/macfuse-library/fuse.pc.in \
+  > /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/lib/pkgconfig/fuse.pc && \
+  rm -rf /tmp/library.tar.gz /opt/macfuse-library
 
 # Download Android NDK (for Bionic C headers/linker; used directly via CC/LINKER env vars)
 RUN curl -L "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip && \
-    echo "${NDK_SHA1}  /tmp/ndk.zip" | sha1sum -c && \
-    unzip -q /tmp/ndk.zip -d /opt && \
-    rm /tmp/ndk.zip
+  echo "${NDK_SHA1}  /tmp/ndk.zip" | sha1sum -c && \
+  unzip -q /tmp/ndk.zip -d /opt && \
+  rm /tmp/ndk.zip
 ENV ANDROID_NDK_HOME="/opt/android-ndk-${NDK_VERSION}"
 ENV CC_aarch64_linux_android="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
 ENV AR_aarch64_linux_android="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
@@ -115,9 +115,9 @@ ENV CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${ANDROID_NDK_HOME}/toolchains/ll
 
 # Download Zig (used by cargo-zigbuild for cross-compilation)
 RUN curl -L "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz && \
-    echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c && \
-    tar -xJf /tmp/zig.tar.xz -C /opt && \
-    rm /tmp/zig.tar.xz
+  echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c && \
+  tar -xJf /tmp/zig.tar.xz -C /opt && \
+  rm /tmp/zig.tar.xz
 ENV PATH="/opt/zig-x86_64-linux-${ZIG_VERSION}:${PATH}"
 
 # Keep Zig's global cache off $HOME/.cache so it is stable regardless of UID.

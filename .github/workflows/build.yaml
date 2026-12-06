@@ -3,8 +3,7 @@ name: build
 # Plan-B release build on GitHub-hosted runners. The canonical release build
 # uses the pinned Docker image via tools/docker/build.py.
 #
-# Runs nightly on main and on manual dispatch. A nightly run is skipped when
-# main still points at the commit of the last successful scheduled build.
+# Runs on manual dispatch.
 #
 # The ref (branch or tag) to build is selected when dispatching the workflow
 # (the GitHub UI's "Use workflow from" selector, or `gh workflow run --ref`).
@@ -56,9 +55,6 @@ on:
         required: false
         default: true
         type: boolean
-  schedule:
-    # Nightly on the default branch. GitHub cron uses UTC.
-    - cron: '17 2 * * *'
 
 permissions:
   contents: read

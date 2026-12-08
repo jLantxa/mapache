@@ -502,9 +502,11 @@ The following variables are passed to every hook script:
 | `MAPACHE_REPOSITORY` | The repository URL |
 | `MAPACHE_RESULT` | (Post hooks only) `"success"` or the error message if the command failed |
 
-For security, the `MAPACHE_USERNAME` and `MAPACHE_PASSWORD` environment
-variables are **stripped** from the hook environment and are never accessible
-to hook scripts.
+For security, environment variables that carry credentials are **stripped**
+from the hook environment and are never accessible to hook scripts. This
+includes `MAPACHE_USERNAME`, `MAPACHE_PASSWORD`, `MAPACHE_PASSWORD_COMMAND`,
+and the AWS credential variables mapache reads (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`).
 
 ### Timeout
 

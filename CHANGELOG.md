@@ -19,6 +19,10 @@
 
 ### Fixed
 
+- Hooks no longer inherit credentials from the environment. Alongside
+  `MAPACHE_USERNAME` and `MAPACHE_PASSWORD`, the hook environment now strips
+  `MAPACHE_PASSWORD_COMMAND` and the AWS credentials mapache reads for S3
+  (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`).
 - Restore progress no longer freezes with a stale ETA/rate after file data is
   copied; it now shows the current restore stage (including metadata restore)
   with an active spinner.

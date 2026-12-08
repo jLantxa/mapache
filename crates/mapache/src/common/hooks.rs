@@ -4,10 +4,7 @@ use tokio::{process::Command, time::timeout};
 
 use crate::{
     common::error::{MapacheError, Result},
-    common::{
-        config::CommandHooks,
-        vars::{PASSWORD_ENVVAR, USERNAME_ENVVAR},
-    },
+    common::{config::CommandHooks, vars::SECRET_ENVVARS},
 };
 
 /// Run the pre-hook. Fails (aborts the command) if the hook exits non-zero.
@@ -134,8 +131,9 @@ async fn run_hook(
     }
 
     // Strip sensitive env vars so hooks can't read them.
-    child.env_remove(USERNAME_ENVVAR);
-    child.env_remove(PASSWORD_ENVVAR);
+    for name in SECRET_ENVVARS {
+        child.env_remove(name);
+    }
 
     let mut child = child.spawn().map_err(|e| {
         MapacheError::Hook(format!("failed to execute hook for {command_name}: {e}"))
@@ -306,31 +304,33 @@ mod tests {
 
     #[tokio::test]
     async fn test_sensitive_env_stripped() {
-        // Set sensitive env vars in the current process; the hook should NOT
-        // see them because run_hook strips MAPACHE_USERNAME and MAPACHE_PASSWORD.
-        // SAFETY: single-threaded test, no concurrent env access.
+        // Set every secret env var in the current process; the hook should NOT
+        // see any of them because run_hook strips all of SECRET_ENVVARS.
+        // SAFETY: test-only env mutation with placeholder values.
         unsafe {
-            std::env::set_var(USERNAME_ENVVAR, "secret_user");
-            std::env::set_var(PASSWORD_ENVVAR, "secret_pass");
+            for name in SECRET_ENVVARS {
+                std::env::set_var(name, "canary-secret");
+            }
         }
 
-        // Hook succeeds if neither sensitive var is set.
-        assert!(
-            run_hook(
-                r#"test -z "${MAPACHE_USERNAME-}" && test -z "${MAPACHE_PASSWORD-}" "#,
+        // Hook succeeds only if the variable is not visible to it.
+        for name in SECRET_ENVVARS {
+            let result = run_hook(
+                &format!(r#"test -z "${{{name}-}}""#),
                 "cmd",
                 "repo",
                 None,
                 None,
             )
-            .await
-            .is_ok()
-        );
+            .await;
+            assert!(result.is_ok(), "hook inherited sensitive env var {name}");
+        }
 
-        // SAFETY: single-threaded test, no concurrent env access.
+        // SAFETY: test-only env cleanup.
         unsafe {
-            std::env::remove_var(USERNAME_ENVVAR);
-            std::env::remove_var(PASSWORD_ENVVAR);
+            for name in SECRET_ENVVARS {
+                std::env::remove_var(name);
+            }
         }
     }
 }

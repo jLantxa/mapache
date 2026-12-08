@@ -11,6 +11,19 @@ pub(crate) const PASSWORD_ENVVAR: &str = "MAPACHE_PASSWORD";
 /// credentials (`{"username": ..., "password": ...}`).
 pub(crate) const PASSWORD_COMMAND_ENVVAR: &str = "MAPACHE_PASSWORD_COMMAND";
 
+/// Environment variables that carry secrets. Child processes such as hooks
+/// must not inherit them.
+///
+/// Keep this list in sync with every credential source the program reads.
+pub(crate) const SECRET_ENVVARS: &[&str] = &[
+    USERNAME_ENVVAR,
+    PASSWORD_ENVVAR,
+    PASSWORD_COMMAND_ENVVAR,
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
+
 /// Debug log output directory
 pub(crate) const DEBUG_PATH_ENVVAR: &str = "MAPACHE_DEBUG_PATH";
 

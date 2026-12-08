@@ -60,8 +60,8 @@ impl ToExitCode for LsError {
         sized output."
 )]
 pub struct CmdArgs {
-    /// Snapshot ID (prefix) or 'latest' for the most recent snapshots.
-    #[clap(value_parser, default_value_t = UseSnapshot::Latest)]
+    /// Snapshot ID (prefix) or 'latest' for the most recent snapshot.
+    #[arg(value_parser = clap::value_parser!(UseSnapshot))]
     pub snapshot: UseSnapshot,
 
     /// Path

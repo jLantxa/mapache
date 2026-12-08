@@ -1292,6 +1292,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "mapache",
             "restore",
+            "latest",
             "--include",
             comma_path,
             "--exclude",

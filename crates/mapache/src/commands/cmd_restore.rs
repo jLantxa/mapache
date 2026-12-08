@@ -101,15 +101,14 @@ impl std::fmt::Display for Strategy {
 #[clap(
     about = "Restore a snapshot to a target path",
     long_about = "Restore a snapshot to a target path.\n\n\
-        By default, restores the most recent snapshot. Specify a snapshot ID\n\
-        or use 'latest' as the first argument.\n\n\
+        Specify a snapshot ID or 'latest' for the most recent snapshot.\n\n\
         Use --dry-run to simulate the restoration and detect errors before\n\
         writing any files."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CmdArgs {
-    /// The ID of the snapshot to restore, or 'latest' to restore the most recent snapshot saved.
-    #[arg(value_parser = clap::value_parser!(UseSnapshot), default_value_t=UseSnapshot::Latest)]
+    /// The ID of the snapshot to restore, or 'latest' for the most recent snapshot.
+    #[arg(value_parser = clap::value_parser!(UseSnapshot))]
     #[serde(default)]
     pub snapshot: UseSnapshot,
 

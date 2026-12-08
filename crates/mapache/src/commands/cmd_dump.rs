@@ -49,8 +49,8 @@ impl ToExitCode for DumpError {
         recent one, and pass the file's path inside the snapshot with --path."
 )]
 pub struct CmdArgs {
-    /// Snapshot ID (prefix) or 'latest'
-    #[clap(value_parser, default_value_t = UseSnapshot::Latest)]
+    /// Snapshot ID (prefix) or 'latest' for the most recent snapshot.
+    #[arg(value_parser = clap::value_parser!(UseSnapshot))]
     pub snapshot: UseSnapshot,
 
     /// Path to the file inside the snapshot

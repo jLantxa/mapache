@@ -14,6 +14,8 @@
   dedicated Ratio column shows the raw-to-stored ratio, and the separate
   result line now includes the processed item and skipped counts. The TUI
   snapshot summary shows the same ratio column.
+- Require the snapshot ID (or latest) explicitly in `amend`, `dump`, `ls` and
+  `restore` commands.
 
 ### Fixed
 

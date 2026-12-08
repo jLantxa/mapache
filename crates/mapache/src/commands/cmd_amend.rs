@@ -58,21 +58,21 @@ impl ToExitCode for AmendError {
 }
 
 #[derive(Args, Debug, Clone)]
-#[clap(group = ArgGroup::new("snapshot_group").multiple(false))]
+#[clap(group = ArgGroup::new("snapshot_group").multiple(false).required(true))]
 #[clap(group = ArgGroup::new("tags_group").multiple(false))]
 #[clap(group = ArgGroup::new("description_group").multiple(false))]
 #[clap(
     about = "Amend an existing snapshot",
     long_about = "Amend an existing snapshot's metadata: tags, description, or exclude paths.\n\n\
-        By default amends the most recent snapshot. Pass one or more snapshot IDs\n\
-        to amend specific ones, or --all to apply the changes to every snapshot.\n\
+        Pass one or more snapshot IDs (or 'latest') to amend specific snapshots,\n\
+        or --all to apply the changes to every snapshot.\n\
         The amended snapshot is rewritten; use --keep-old to retain the original."
 )]
 pub struct CmdArgs {
-    /// One or more snapshot IDs to amend, or 'latest' to amend the most recent snapshot.
+    /// One or more snapshot IDs to amend, or 'latest' for the most recent snapshot.
     #[arg(
         value_parser = clap::value_parser!(UseSnapshot),
-        num_args = 0..,
+        num_args = 1..,
         group = "snapshot_group"
     )]
     pub snapshot: Option<Vec<UseSnapshot>>,
@@ -140,10 +140,7 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), AmendEr
                     }
                 }
             } else {
-                let mut selected: Vec<UseSnapshot> = args.snapshot.clone().unwrap_or_default();
-                if selected.is_empty() {
-                    selected.push(UseSnapshot::Latest);
-                }
+                let selected: Vec<UseSnapshot> = args.snapshot.clone().unwrap_or_default();
 
                 for use_snapshot in &selected {
                     match find_use_snapshot(repo.clone(), use_snapshot).await {

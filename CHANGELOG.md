@@ -19,6 +19,9 @@
 
 ### Fixed
 
+- Restore progress no longer freezes with a stale ETA/rate after file data is
+  copied; it now shows the current restore stage (including metadata restore)
+  with an active spinner.
 - Cache read/write/invalidation errors no longer abort commands. Cache misses,
   unreadable or poisoned cache entries, failed cache writes, and failed cache
   invalidations are logged as warnings and the backend is used as the source of

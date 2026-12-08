@@ -88,12 +88,33 @@ pub enum BackupEvent {
 // Restore
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStage {
+    Planning,
+    RestoringFiles,
+    CreatingHardlinks,
+    RestoringMetadata,
+}
+
+impl RestoreStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planning => "Planning restore...",
+            Self::RestoringFiles => "Restoring files...",
+            Self::CreatingHardlinks => "Creating hardlinks...",
+            Self::RestoringMetadata => "Restoring metadata...",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RestoreEvent {
     /// A node was visited during planning.
     NodeVisited(u64),
     /// Plan is complete; totals are known.
     PlanBuilt { total_items: u64, total_bytes: u64 },
+    /// Current restore stage.
+    Stage(RestoreStage),
     /// A single item has been restored or skipped.
     ItemProcessed(PathBuf),
     /// A number of bytes written.

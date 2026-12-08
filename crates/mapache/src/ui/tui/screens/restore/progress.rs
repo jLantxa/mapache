@@ -23,6 +23,9 @@ pub fn handle_event(state: &mut TaskProgressState, event: RestoreEvent) {
             state.rate_estimator.reset();
             state.set_expected(total_items, total_bytes);
         }
+        RestoreEvent::Stage(stage) => {
+            state.set_message(stage.as_str().to_string());
+        }
         RestoreEvent::ItemProcessed(_) => {
             state.add_processed_items(1);
         }

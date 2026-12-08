@@ -166,6 +166,10 @@ fn make_event_sender_with_reporter(
                 state.num_expected_bytes.store(b, Ordering::Relaxed);
                 state.emit_status_update();
             }
+            RestoreEvent::Stage(stage) => {
+                *state.current_stage.lock() = stage.as_str().to_string();
+                state.emit_status_update();
+            }
             RestoreEvent::ItemProcessed(_) => {
                 state.processed_items_count.fetch_add(1, Ordering::Relaxed);
                 if state.should_emit_update() {

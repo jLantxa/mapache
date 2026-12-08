@@ -15,7 +15,7 @@ use crate::{
         SPINNER_TICK_CHARS,
         cli::{color::Colorize, with_scan_bar},
         default_bar_draw_target, default_progress_style,
-        events::{Event, EventSender, RestoreEvent},
+        events::{Event, EventSender, RestoreEvent, RestoreStage},
     },
     utils::{self, rate_estimator::RateEstimator},
 };
@@ -27,6 +27,7 @@ struct CliRestoreState {
     error_counter: Arc<AtomicU64>,
     warning_counter: Arc<AtomicU64>,
     mp: MultiProgress,
+    status_bar: ProgressBar,
     progress_bar: ProgressBar,
     companion_bar: ProgressBar,
     num_expected_items: Arc<AtomicU64>,
@@ -39,7 +40,41 @@ impl CliRestoreState {
     fn finalize(&self) {
         self.companion_bar.finish_and_clear();
         self.progress_bar.finish_and_clear();
+        self.status_bar.finish_and_clear();
         let _ = self.mp.clear();
+    }
+
+    fn set_stage(&self, stage: RestoreStage) {
+        self.status_bar.set_message(stage.as_str().to_string());
+
+        if matches!(
+            stage,
+            RestoreStage::CreatingHardlinks | RestoreStage::RestoringMetadata
+        ) {
+            // File data copy is done; stop showing ETA/rate which no longer apply.
+            let done_style = default_progress_style()
+                .tick_chars(SPINNER_TICK_CHARS)
+                .with_key(
+                    "custom_elapsed",
+                    |_state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                        let _ = w.write_str(&utils::pretty_print_duration(_state.elapsed()));
+                    },
+                )
+                .with_key(
+                    "processed_bytes_fmt",
+                    move |state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                        let current = state.pos();
+                        let total = state.len().unwrap_or(0);
+                        let _ = w.write_str(&utils::format_size_binary(current, 3));
+                        if total > current {
+                            let _ = write!(w, " / {}", utils::format_size_binary(total, 3));
+                        }
+                    },
+                )
+                .template("[{percent} %] [{bar:20.cyan/white}] [{custom_elapsed}] [{processed_bytes_fmt}]")
+                .expect("Invalid progress bar template for restore post-copy");
+            self.progress_bar.set_style(done_style);
+        }
     }
 
     fn set_visited_nodes(&self, _count: u64) {
@@ -241,6 +276,16 @@ pub(crate) fn make_event_sender(
     );
     companion_bar.enable_steady_tick(refresh_interval);
 
+    let status_bar = mp.add(ProgressBar::no_length());
+    status_bar.set_style(
+        ProgressStyle::default_spinner()
+            .template("{spinner:.cyan} {msg}")
+            .expect("Invalid progress bar template for restore status")
+            .tick_chars(SPINNER_TICK_CHARS),
+    );
+    status_bar.set_message("Planning restore...".to_string());
+    status_bar.enable_steady_tick(refresh_interval);
+
     let state = Arc::new(CliRestoreState {
         processed_items_count: processed_items_count.clone(),
         processed_bytes_count: processed_bytes_count.clone(),
@@ -248,6 +293,7 @@ pub(crate) fn make_event_sender(
         error_counter: error_counter.clone(),
         warning_counter: warning_counter.clone(),
         mp,
+        status_bar,
         progress_bar,
         companion_bar,
         num_expected_items: num_expected_items_atom,
@@ -267,6 +313,9 @@ pub(crate) fn make_event_sender(
                 total_bytes: b,
             } => {
                 state.resize_workload(t, b);
+            }
+            RestoreEvent::Stage(stage) => {
+                state.set_stage(stage);
             }
             RestoreEvent::ItemProcessed(ref path) => {
                 state.processed_item(path);

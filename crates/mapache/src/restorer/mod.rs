@@ -42,7 +42,7 @@ use crate::{
     },
     fs::{filesystem, node::Node, path_exists, tree::SerializedNodeStream},
     repository::{repo::Repository, snapshot::Snapshot},
-    ui::events::{Event, EventSender, RestoreEvent, emit_event},
+    ui::events::{Event, EventSender, RestoreEvent, RestoreStage, emit_event},
     utils,
 };
 
@@ -453,6 +453,10 @@ impl Restorer {
     async fn restore(&self, snapshot: &Snapshot) -> Result<()> {
         let tree_id = snapshot.tree;
         tracing::info!(target: "restorer", "Starting restore of tree {tree_id}");
+        emit_event(
+            &self.event_sender,
+            Event::Restore(RestoreEvent::Stage(RestoreStage::Planning)),
+        );
 
         if !self.opts.dry_run {
             fs::create_dir_all(&self.target_path)?;
@@ -485,6 +489,10 @@ impl Restorer {
                 total_items,
                 total_bytes,
             }),
+        );
+        emit_event(
+            &self.event_sender,
+            Event::Restore(RestoreEvent::Stage(RestoreStage::RestoringFiles)),
         );
 
         // Second pass: streaming restore
@@ -933,6 +941,12 @@ impl Restorer {
         // Create pending hardlinks (cross-chunk)
         if !dry_run {
             let hardlinks = std::mem::take(&mut *pending_hardlinks.lock());
+            if !hardlinks.is_empty() {
+                emit_event(
+                    &self.event_sender,
+                    Event::Restore(RestoreEvent::Stage(RestoreStage::CreatingHardlinks)),
+                );
+            }
             for (secondary, primary) in &hardlinks {
                 if self.shutdown_signal.load(Ordering::Acquire) {
                     return Err(MapacheError::Interrupted);
@@ -994,6 +1008,10 @@ impl Restorer {
         // This is cheaper on memory than accumulating metadata during the
         // first pass, at the cost of re-reading tree blobs.
         tracing::info!(target: "restorer", "Restoring metadata");
+        emit_event(
+            &self.event_sender,
+            Event::Restore(RestoreEvent::Stage(RestoreStage::RestoringMetadata)),
+        );
         self.restore_metadata(
             tree_id,
             self.opts.include.clone(),

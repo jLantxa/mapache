@@ -94,7 +94,7 @@ the [Rust toolchain](https://rustup.rs/) and a C toolchain, but no other
 build dependencies. To install a specific version:
 
 ```bash
-cargo install mapache --version 0.9.0
+cargo install mapache --version 0.9.1
 ```
 
 > **macOS:** the `mount` feature needs FUSE on your machine, which is up

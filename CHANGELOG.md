@@ -16,6 +16,11 @@
   snapshot summary shows the same ratio column.
 - Require the snapshot ID (or latest) explicitly in `amend`, `dump`, `ls` and
   `restore` commands.
+- `repack`/`clean` automatic parallelism now sizes the encode workers against
+  the whole GC Pack budget instead of sharing it with the packer pool, and the
+  packers are accounted as I/O in the Write group. On a 24-core machine this
+  raises repack from 6 to 13 encode workers (snapshot gets 12 readers) and
+  doubles the concurrent segment-read window from 4 to 8.
 
 ### Fixed
 

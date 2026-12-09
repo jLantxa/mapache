@@ -488,7 +488,12 @@ fn group_site_count(pipeline: Pipeline, group: BudgetGroup) -> usize {
         (Pipeline::Verify, BudgetGroup::Io) => 2,
         (Pipeline::Verify, BudgetGroup::Decode) => 1,
         (Pipeline::Gc, BudgetGroup::Io) => 6,
-        (Pipeline::Gc, BudgetGroup::Pack) | (Pipeline::Gc, BudgetGroup::Write) => 2,
+        // Repack encode workers are the only CPU-heavy site in the Pack group;
+        // they must not compete with the mostly-I/O packer pool, which now
+        // lives in the Write group.
+        (Pipeline::Gc, BudgetGroup::Pack) => 1,
+        // Delete, delete-small and the packer pool share the Write group.
+        (Pipeline::Gc, BudgetGroup::Write) => 3,
         _ => 1,
     }
 }
@@ -980,6 +985,11 @@ impl Plan {
             config.and_then(|c| c.restore_max_open_files),
         );
         // GC / clean / repack.
+        //
+        // Repack workers decode, verify and re-encode every blob, so they are
+        // the CPU-bound stage of the pipeline. They are sized against the whole
+        // Pack group: at the same CPU count this gives them at least as many
+        // workers as a snapshot has readers, instead of half of them.
         let gc_repack_workers = resolver.resolve_explicit(
             SiteSpec::new(
                 Pipeline::Gc,
@@ -988,26 +998,29 @@ impl Plan {
                 1.0,
                 2 * MAX_CHUNK_SIZE,
                 1,
-                16,
+                32,
             ),
             config.and_then(|c| c.gc_repack_concurrency),
         );
+        // Packers only buffer, finalize and upload already-encoded blobs, so
+        // they are I/O-bound and belong to the Write group rather than sharing
+        // the Pack group's CPU with the encode workers.
         let gc_repack_packers = resolver
             .resolve(SiteSpec::new(
                 Pipeline::Gc,
-                BudgetGroup::Pack,
+                BudgetGroup::Write,
                 "gc.packers",
-                2.0,
+                0.25,
                 packer_bytes,
                 1,
-                8,
+                16,
             ))
             .min(gc_repack_workers);
         let gc_segment_window = resolver.resolve(SiteSpec::new(
             Pipeline::Gc,
             BudgetGroup::Io,
             "gc.segment-window",
-            0.25,
+            0.125,
             segment_max,
             1,
             8,
@@ -1924,6 +1937,22 @@ mod tests {
                 verify.used_bytes,
                 verify.allocated_bytes
             );
+        }
+    }
+
+    #[test]
+    fn gc_repack_workers_keep_pace_with_snapshot_readers() {
+        for (cpus, gib) in [(2, 2), (8, 16), (16, 32), (24, 40), (64, 256)] {
+            let plan = build(cpus, gib, 16);
+            assert!(
+                plan.gc_repack_workers >= plan.snapshot_readers,
+                "{cpus} CPUs: gc workers {} < snapshot readers {} ({})",
+                plan.gc_repack_workers,
+                plan.snapshot_readers,
+                plan.summary()
+            );
+            assert!(plan.gc_repack_packers >= 1);
+            assert!(plan.gc_repack_packers <= plan.gc_repack_workers);
         }
     }
 

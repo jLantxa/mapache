@@ -1468,7 +1468,8 @@ Old packs are removed after the replacement index is persisted. Repack requires
 an exclusive lock and may take significant time on large repositories.
 Re-encoding, segment reads, pack finalization and deletion use separate limits
 derived from available CPUs and memory. `[runtime].gc-repack-concurrency` can
-override encode-worker parallelism. The progress bar shows elapsed time and ETA, and the
+override encode-worker parallelism; by default it is sized to match `snapshot`
+readers, while packers and segment reads scale on their own. The progress bar shows elapsed time and ETA, and the
 command can be interrupted with Ctrl+C; an interrupted run leaves the existing
 index and packs intact.
 

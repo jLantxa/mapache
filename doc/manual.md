@@ -1364,6 +1364,10 @@ The garbage collector:
    - **Unused packs** — packs where no blobs are referenced (removed).
    - **Obsolete packs** — packs with blobs that will be repacked.
    - **Small packs** — packs smaller than the minimum size threshold (repacked).
+   - **Stale index entries** — the index references a pack file that no longer
+     exists and that no snapshot depends on (removed from the index). If a
+     snapshot still depends on a missing pack, cleanup aborts instead of
+     deleting anything.
    - **Tolerated packs** — packs with garbage below the tolerance threshold
      (kept as-is).
 3. Repacks small packs and obsolete-pack survivors into new pack files.

@@ -1414,8 +1414,14 @@ impl Repository {
         Ok(())
     }
 
-    pub async fn flush_and_finalize_pack_saver(&self) -> Result<RepoStatsSnapshot> {
-        tracing::info!(target: "repo", "Finalizing pack saver");
+    /// Stops the pack-saver thread and joins it without persisting the index.
+    ///
+    /// Used on GC failure paths: leaving the thread running would let it keep
+    /// writing packs and mutating the in-memory index while a later in-process
+    /// run (e.g. a retried TUI clean) is already scanning or deleting. The
+    /// on-disk index is intentionally left untouched so the previous, complete
+    /// index files remain authoritative.
+    pub async fn shutdown_pack_saver(&self) -> Result<()> {
         // Signal PackSaver to stop by dropping the channel
         let tx = self.pack_saver_tx.write().take();
         drop(tx);
@@ -1430,6 +1436,13 @@ impl Repository {
             .await
             .map_err(|e| MapacheError::task_panicked("pack saver", e))??;
         }
+
+        Ok(())
+    }
+
+    pub async fn flush_and_finalize_pack_saver(&self) -> Result<RepoStatsSnapshot> {
+        tracing::info!(target: "repo", "Finalizing pack saver");
+        self.shutdown_pack_saver().await?;
 
         tracing::info!(target: "repo", "Persisting index");
         let index_size = self.index().persist(self).await?;
@@ -1447,6 +1460,12 @@ impl Repository {
 
     pub fn index(&self) -> Arc<MasterIndex> {
         self.master_index.clone()
+    }
+
+    /// Whether a pack-saver thread is currently owned by this repository.
+    #[cfg(test)]
+    pub(crate) fn pack_saver_is_running(&self) -> bool {
+        self.pack_saver_handle.read().is_some()
     }
 
     pub fn objects_path(&self) -> &Path {

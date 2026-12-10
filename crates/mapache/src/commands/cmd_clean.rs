@@ -195,11 +195,12 @@ pub async fn run_with_repo(
                     plan.referenced_blobs.len()
                 );
                 ui::cli::log!(
-                    "  Packs: {} referenced, {} unused, {} obsolete, {} small, {} tolerated",
+                    "  Packs: {} referenced, {} unused, {} obsolete, {} small, {} stale, {} tolerated",
                     plan.referenced_packs.len(),
                     plan.unused_packs.len(),
                     plan.obsolete_packs.len(),
                     plan.actionable_small_packs(),
+                    plan.stale_index_packs.len(),
                     plan.tolerated_packs
                 );
 
@@ -211,6 +212,7 @@ pub async fn run_with_repo(
                 }
 
                 let actionable = plan.unused_packs.len()
+                    + plan.stale_index_packs.len()
                     + plan.obsolete_packs.len()
                     + plan.actionable_small_packs();
                 if !plan.unresolved_references.is_empty() {
@@ -219,8 +221,9 @@ pub async fn run_with_repo(
                     );
                 } else if actionable > 0 {
                     ui::cli::log!(
-                        "  Action: removing {} unused, repacking {} obsolete + {} small",
+                        "  Action: removing {} unused, dropping {} stale, repacking {} obsolete + {} small",
                         plan.unused_packs.len(),
+                        plan.stale_index_packs.len(),
                         plan.obsolete_packs.len(),
                         plan.actionable_small_packs()
                     );
@@ -253,6 +256,7 @@ pub async fn run_with_repo(
                 unused_packs: report.unused_packs,
                 obsolete_packs: report.obsolete_packs,
                 small_packs: report.small_packs,
+                stale_packs: report.stale_packs,
                 tolerated_packs: report.tolerated_packs,
                 unresolved_references: report.unresolved_references,
                 added_bytes: report.added_bytes,
@@ -277,8 +281,9 @@ pub async fn run_with_repo(
             );
         } else if report.dry_run {
             ui::cli::log!(
-                "[DRY RUN] Cleanup would remove {} unused packs and repack {} packs",
+                "[DRY RUN] Cleanup would remove {} unused packs, drop {} stale index entries and repack {} packs",
                 report.unused_packs,
+                report.stale_packs,
                 report.obsolete_packs + report.small_packs
             );
         } else {
@@ -332,6 +337,7 @@ pub struct CleanReport {
     pub unused_packs: usize,
     pub obsolete_packs: usize,
     pub small_packs: usize,
+    pub stale_packs: usize,
     pub tolerated_packs: usize,
     pub unresolved_references: usize,
     pub repacked_blobs: usize,
@@ -353,7 +359,10 @@ impl CleanReport {
     /// Whether the run made no changes, or a dry run planned no changes.
     pub fn is_noop(&self) -> bool {
         if self.dry_run {
-            return self.unused_packs == 0 && self.obsolete_packs == 0 && self.small_packs == 0;
+            return self.unused_packs == 0
+                && self.obsolete_packs == 0
+                && self.small_packs == 0
+                && self.stale_packs == 0;
         }
         self.added_bytes == 0 && self.deleted_bytes == 0
     }
@@ -420,6 +429,7 @@ where
         unused_packs: plan.unused_packs.len(),
         obsolete_packs: plan.obsolete_packs.len(),
         small_packs: plan.actionable_small_packs(),
+        stale_packs: plan.stale_index_packs.len(),
         tolerated_packs: plan.tolerated_packs,
         unresolved_references: plan.unresolved_references.len(),
         dry_run,
@@ -501,6 +511,10 @@ mod tests {
                 small_packs: 2,
                 ..Default::default()
             },
+            CleanReport {
+                stale_packs: 1,
+                ..Default::default()
+            },
         ] {
             assert!(report.is_noop());
             assert!(
@@ -529,6 +543,7 @@ struct CleanOutput {
     unused_packs: usize,
     obsolete_packs: usize,
     small_packs: usize,
+    stale_packs: usize,
     tolerated_packs: usize,
     unresolved_references: usize,
 

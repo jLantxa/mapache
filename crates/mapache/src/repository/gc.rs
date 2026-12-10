@@ -669,7 +669,34 @@ impl Plan {
             tracing::info!(target: "gc", "Repacking {} obsolete packs", self.obsolete_packs.len());
             self.repo.init_pack_saver(defaults::gc_repack_packers())?;
 
-            gc_sizes.repacked_blobs = self.repack(reporter.0.clone()).await?;
+            // `repack` already rewrote the in-memory index. If it fails, stop
+            // the pack-saver thread before returning: leaving it alive would
+            // let it keep writing packs and mutating the index while a later
+            // in-process run scans or deletes. Old index files and packs are
+            // untouched, so the previous repository state remains authoritative.
+            gc_sizes.repacked_blobs = match self.repack(reporter.0.clone()).await {
+                Ok(repacked_blobs) => repacked_blobs,
+                Err(error) => {
+                    if let Err(shutdown_error) = self.repo.shutdown_pack_saver().await {
+                        tracing::error!(
+                            target: "gc",
+                            "Failed to shut down pack saver after repack failure: {shutdown_error}"
+                        );
+                    }
+                    // Drop the partially rewritten in-memory index: the old
+                    // index files on disk still describe the complete
+                    // repository, so reload them before returning. This keeps a
+                    // retried in-process run from starting off a partially
+                    // cleaned view.
+                    if let Err(reload_error) = self.repo.reload_master_index().await {
+                        tracing::error!(
+                            target: "gc",
+                            "Failed to reload master index after repack failure: {reload_error}"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
 
             // New index is now on disk; subsequent deletions are safe to
             // interrupt partway.
@@ -1264,7 +1291,7 @@ mod tests {
     use crate::{
         backend::{
             StorageBackend, StorageHint,
-            mock::{BackendOp, MockBackend},
+            mock::{BackendOp, MockBackend, MockEffect},
         },
         common::{BlobType, defaults::TEST_REPO_CONFIG, time, traits::BlobSaver},
         fs::{
@@ -1665,7 +1692,9 @@ mod tests {
                 .iter()
                 .all(|entry| !matches!(entry.op, BackendOp::Remove(_)))
         );
-        repo.flush_and_finalize_pack_saver().await?;
+        // The failed repack must stop its pack saver; otherwise it could keep
+        // writing packs behind a later in-process GC attempt.
+        assert!(!repo.pack_saver_is_running());
         Ok(())
     }
 
@@ -1769,6 +1798,87 @@ mod tests {
                     .all(|entry| !matches!(entry.op, BackendOp::Remove(_)))
             );
         }
+        Ok(())
+    }
+
+    /// A failed old-index deletion must abort before any pack is deleted.
+    ///
+    /// The ordering is what makes cleanup crash/failure safe: as long as an old
+    /// index file survives, the packs it points at must survive too. Otherwise
+    /// the stale index would reference deleted packs on the next reload.
+    #[tokio::test]
+    async fn test_failed_index_delete_does_not_delete_packs() -> Result<()> {
+        let (repo, backend) = init_repo().await?;
+
+        // A snapshot-referenced pack.
+        let blob_id = ID::from_content(b"referenced");
+        let (pack_id, descriptors) = write_raw_pack(&repo, vec![(blob_id, b"referenced")]).await?;
+        repo.index().add_pack(&repo, &pack_id, descriptors).await?;
+        repo.init_pack_saver(2)?;
+        let mut tree = Tree::new(vec![make_node("file.txt", vec![blob_id])]);
+        let tree_id = tree
+            .save_to_store(repo.clone() as Arc<dyn BlobSaver>)
+            .await?;
+        repo.flush_and_finalize_pack_saver().await?;
+        save_snapshot(&repo, tree_id).await?;
+
+        // An unused pack that a successful run would delete.
+        let unused_id = ID::from_content(b"unused");
+        let (unused_pack, descriptors) =
+            write_raw_pack(&repo, vec![(unused_id, b"unused")]).await?;
+        repo.index()
+            .add_pack(&repo, &unused_pack, descriptors)
+            .await?;
+        repo.index().persist(&repo).await?;
+
+        let old_index_paths: IdSet<PathBuf> = repo
+            .index()
+            .ids()
+            .iter()
+            .map(|id| repo.get_path(ContentIdType::Index, id))
+            .collect();
+
+        let mut plan = super::scan(
+            repo.clone(),
+            0.0,
+            noop_sender(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+        // Force the repack branch even if the small-pack heuristics change.
+        plan.obsolete_packs.insert(pack_id);
+        assert!(plan.unused_packs.contains(&unused_pack));
+
+        let old_index_paths = Arc::new(old_index_paths);
+        backend.add_hook(Arc::new(move |op| {
+            if let BackendOp::Remove(path) = op
+                && old_index_paths.contains(path)
+            {
+                return MockEffect {
+                    result_override: Some(Err(MapacheError::Backend(
+                        "injected index delete failure".to_string(),
+                    ))),
+                    ..Default::default()
+                };
+            }
+            MockEffect::default()
+        }));
+        backend.clear_history();
+
+        let error = plan.execute(noop_sender()).await.unwrap_err();
+        assert!(error.to_string().contains("obsolete index file"), "{error}");
+
+        let remaining = repo.list_packs().await?;
+        assert!(remaining.contains(&pack_id), "referenced pack was deleted");
+        assert!(remaining.contains(&unused_pack), "unused pack was deleted");
+        assert!(backend.history().iter().all(|entry| {
+            !matches!(&entry.op, BackendOp::Remove(path)
+                if path == &repo.get_path(ContentIdType::Pack, &pack_id)
+                    || path == &repo.get_path(ContentIdType::Pack, &unused_pack))
+        }));
+
+        repo.reload_master_index().await?;
+        assert_eq!(repo.load_blob(&blob_id).await?, b"referenced");
         Ok(())
     }
 
@@ -2265,6 +2375,11 @@ mod tests {
             matches!(&err, MapacheError::Interrupted),
             "expected Interrupted, got: {err}"
         );
+
+        // The failed run must also restore the in-memory index so a retry in
+        // the same process does not start from a partially cleaned view.
+        assert_eq!(repo.load_blob(&blob_a).await?, b"aaaa");
+        assert_eq!(repo.load_blob(&blob_b).await?, b"bbbb");
 
         // The on-disk index (old files plus any pre-repack rewrite) must still
         // resolve every referenced blob.

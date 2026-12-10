@@ -13,8 +13,13 @@
   retained even if they were initially scheduled for repacking.
 - `clean --no-repack` now also prevents repacking duplicate and small packs,
   rather than only tolerating garbage in partially used packs.
+- A failed `clean`/`repack` now stops and joins its pack-saver thread and reloads
+  the on-disk index before returning, so an in-process retry (for example from
+  the TUI) cannot race a leftover writer or start from a partially rewritten
+  index.
 - `clean --dry-run` reports planned cleanup instead of incorrectly reporting
-  that the repository is already clean when repacking or deletion is needed.
+  that the repository is already clean when repacking, deletion or stale-index
+  cleanup is needed.
 
 ## v0.9.1 (2026-12-09)
 

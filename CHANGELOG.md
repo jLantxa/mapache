@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `sync` now creates the target repository's `locks` directory without copying
+  source lock files.
 - `clean` and `repack` persist and validate the final index before deleting old
   indices or pack files. Cleanup aborts without deleting those files if
   referenced blobs or packs are missing, or if the final index still points to

@@ -236,6 +236,9 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> std::result::Resul
             e.inner()
         ))
     })?;
+    dst_backend
+        .create_dir(std::path::Path::new(LOCKS_DIR))
+        .await?;
 
     let cleanup_handler = CleanupHandler::new_with_callback(move || {
         ui::cli::log!(

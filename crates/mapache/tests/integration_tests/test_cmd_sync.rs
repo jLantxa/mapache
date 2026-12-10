@@ -41,6 +41,9 @@ mod tests {
             .run(&ctx.global)
             .await?;
 
+        assert!(dst_repo_path.join(LOCKS_DIR).is_dir());
+        assert_eq!(std::fs::read_dir(dst_repo_path.join(LOCKS_DIR))?.count(), 0);
+
         let src_backend = Arc::new(LocalFS::new(ctx.repo_path.clone()));
         let dst_backend = Arc::new(LocalFS::new(dst_repo_path));
 

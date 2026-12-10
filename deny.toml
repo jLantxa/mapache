@@ -6,15 +6,9 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# Temporary: mapache itself does not use chrono, and the only remaining edge is
-# dev-only. s3s / s3s-fs 0.17.x still depend on chrono; PR #867 (removes the
-# unused chrono dependency) merged on 2026-09-27 but has not been released yet.
-# russh-sftp 4.0.0 and russh-util 0.66 already replaced chrono with jiff.
-# Remove this ignore once the next published s3s/s3s-fs (expected >= 0.18.0)
-# is chrono-free.
-ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is only pulled in by the dev-only s3s/s3s-fs test dependencies; remove after a chrono-free s3s/s3s-fs release lands." },
-]
+# No advisory ignores are currently needed. `chrono` remains only as a
+# dev-only dependency of s3s/s3s-fs 0.17.x, which cargo-deny does not scan;
+# if it becomes a normal dependency, re-evaluate RUSTSEC-2026-0543 (unmaintained).
 
 [licenses]
 allow = [

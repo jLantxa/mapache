@@ -278,6 +278,14 @@ pub async fn scan(
     }
     plan.zero_blobs = zero_blobs;
 
+    if tolerance == f32::INFINITY {
+        reporter.log(format!(
+            "Found {} obsolete blobs; repacking is disabled",
+            obsolete_blobs_count
+        ));
+        return Ok(plan);
+    }
+
     // Find small packs to repack
     let current_pack_size = repo.pack_size();
     let min_pack_size_factor = defaults::runtime().min_pack_size_factor;
@@ -634,23 +642,29 @@ impl Plan {
             self.obsolete_packs.extend(self.small_tree_packs.drain());
         }
 
-        gc_sizes.deleted_bytes += self.delete_unused_packs(reporter.0.clone()).await?;
+        if let Some(pack_id) = self
+            .unused_packs
+            .iter()
+            .find(|pack_id| self.referenced_packs.contains(pack_id))
+        {
+            return Err(MapacheError::Integrity(format!(
+                "cannot delete snapshot-referenced pack {pack_id} as unused"
+            )));
+        }
 
-        // A pack with no referenced blobs is fully deletable as unused and has
-        // already been removed above. Exclude it from the obsolete set so it is
-        // not repacked and then deleted a second time.
+        // Unused packs need no repacking, but must stay on disk until the
+        // replacement index has been persisted and validated.
         self.obsolete_packs
             .retain(|id| !self.unused_packs.contains(id));
 
-        // Safety checkpoint: only unreferenced items have been deleted so
-        // far. On-disk state is still consistent. Below this, `repack`
+        // Safety checkpoint: no packs or indices have been deleted so far.
+        // Below this, `repack`
         // mutates the in-memory index before the new packs are flushed, so
         // we let it run to completion (or abandon wholesale).
         check_shutdown(&signal)?;
 
-        // Clean unused packs from the index — they were deleted from disk
-        // above but the index still references them. When repacking is needed,
-        // defer this cleanup so it can be combined with obsolete-pack cleanup.
+        // Remove unused pack entries before deleting their files. When repacking
+        // is needed, combine this rewrite with obsolete-pack cleanup.
         if !self.obsolete_packs.is_empty() {
             tracing::info!(target: "gc", "Repacking {} obsolete packs", self.obsolete_packs.len());
             self.repo.init_pack_saver(defaults::gc_repack_packers())?;
@@ -662,7 +676,9 @@ impl Plan {
             let repo_stats = self.repo.flush_and_finalize_pack_saver().await?;
 
             gc_sizes.added_bytes += (repo_stats.data + repo_stats.meta + repo_stats.index).encoded;
+            self.validate_repacked_index().await?;
             gc_sizes.deleted_bytes += self.delete_old_indices(reporter.0.clone()).await?;
+            gc_sizes.deleted_bytes += self.delete_unused_packs(reporter.0.clone()).await?;
             gc_sizes.deleted_bytes += self.delete_obsolete_packs(reporter.0.clone()).await?;
         } else if !self.unused_packs.is_empty() || !self.stale_index_packs.is_empty() {
             let mut packs_to_remove = self.unused_packs.clone();
@@ -673,7 +689,9 @@ impl Plan {
                 .cleanup(Some(&packs_to_remove), Some(&self.referenced_blobs))
                 .await?;
             self.repo.index().persist(&self.repo).await?;
+            self.validate_repacked_index().await?;
             gc_sizes.deleted_bytes += self.delete_old_indices(reporter.0.clone()).await?;
+            gc_sizes.deleted_bytes += self.delete_unused_packs(reporter.0.clone()).await?;
         }
 
         tracing::info!(target: "gc", "Garbage collection execution finished");
@@ -860,9 +878,58 @@ impl Plan {
 
         repack_result?;
         let repacked_blobs = pos.load(Ordering::Relaxed) as usize;
+        if repacked_blobs as u64 != blobs_to_repack {
+            return Err(MapacheError::Integrity(format!(
+                "repack emitted {repacked_blobs} of {blobs_to_repack} selected blobs; preserving old packs and indices"
+            )));
+        }
         r.finish_task(GcTaskKind::RepackingBlobs);
         r.log(format!("Repacked {repacked_blobs} blobs"));
         Ok(repacked_blobs)
+    }
+
+    async fn validate_repacked_index(&mut self) -> Result<()> {
+        let mut missing = self.referenced_blobs.clone();
+        let mut retained_packs = IdSet::default();
+        let existing_packs = self.repo.list_packs().await?;
+        for index_id in self.repo.index().ids() {
+            check_shutdown(&self.shutdown_signal)?;
+            let index = self.repo.load_index(&index_id).await?;
+            for pack in index.packs {
+                if self.unused_packs.contains(&pack.id) || self.stale_index_packs.contains(&pack.id)
+                {
+                    return Err(MapacheError::Integrity(format!(
+                        "final index still references pack {} scheduled for deletion; preserving old packs and indices",
+                        pack.id
+                    )));
+                }
+                if pack.id != ID::default() && !existing_packs.contains(&pack.id) {
+                    return Err(MapacheError::Integrity(format!(
+                        "final index references missing pack {}; preserving old packs and indices",
+                        pack.id
+                    )));
+                }
+                for blob in pack.blobs {
+                    if pack.id == ID::default() && blob.blob_type != BlobType::Zero {
+                        return Err(MapacheError::Integrity(format!(
+                            "final index has no pack for blob {}; preserving old packs and indices",
+                            blob.id
+                        )));
+                    }
+                    missing.remove(&blob.id);
+                }
+                retained_packs.insert(pack.id);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(MapacheError::Integrity(format!(
+                "final index is missing {} referenced blobs; preserving old packs and indices",
+                missing.len()
+            )));
+        }
+        self.obsolete_packs
+            .retain(|id| !retained_packs.contains(id));
+        Ok(())
     }
 
     /// Delete old index files.
@@ -1336,7 +1403,7 @@ mod tests {
     /// to the GC plan's obsolete set so a run of `clean` repacks and repairs it.
     #[tokio::test]
     async fn test_scan_marks_duplicate_pack_as_obsolete() -> Result<()> {
-        let (repo, _backend) = init_repo().await?;
+        let (repo, backend) = init_repo().await?;
 
         repo.init_pack_saver(2)?;
         let blob_a = repo.encode_and_save_blob(
@@ -1357,6 +1424,29 @@ mod tests {
         let (dup_pack, descriptors) =
             write_raw_pack(&repo, vec![(blob_a, b"aaaa"), (blob_a, b"aaaa")]).await?;
         repo.index().add_pack(&repo, &dup_pack, descriptors).await?;
+
+        let no_repack_plan = super::scan(
+            repo.clone(),
+            crate::commands::cmd_clean::effective_tolerance(true, 0.0),
+            noop_sender(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+        assert!(no_repack_plan.obsolete_packs.is_empty());
+        assert!(no_repack_plan.small_data_packs.is_empty());
+        assert!(no_repack_plan.small_tree_packs.is_empty());
+        let referenced_packs = no_repack_plan.referenced_packs.clone();
+        backend.clear_history();
+        let sizes = no_repack_plan.execute(noop_sender()).await?;
+        assert_eq!(sizes.repacked_blobs, 0);
+        let remaining_packs = repo.list_packs().await?;
+        assert!(referenced_packs.is_subset(&remaining_packs));
+        assert!(remaining_packs.contains(&dup_pack));
+        assert!(backend.history().iter().all(|entry| {
+            !matches!(&entry.op, BackendOp::Remove(path) if referenced_packs.iter().any(|id| repo.get_path(ContentIdType::Pack, id) == *path))
+        }));
+        repo.reload_master_index().await?;
+        assert_eq!(repo.load_blob(&blob_a).await?, b"aaaa");
 
         let plan = super::scan(
             repo.clone(),
@@ -1481,6 +1571,20 @@ mod tests {
 
         plan.execute(noop_sender()).await?;
 
+        repo.reload_master_index_with_mode(IndexMode::Lazy(1))
+            .await?;
+        let remaining_packs = repo.list_packs().await?;
+        repo.index()
+            .for_each_id(|_, locator| {
+                assert!(
+                    locator.blob_type == BlobType::Zero
+                        || remaining_packs.contains(&locator.pack_id),
+                    "persisted index points to deleted pack {}",
+                    locator.pack_id
+                );
+            })
+            .await?;
+
         // The phantom pack must be gone.
         let packs = repo.list_packs().await?;
         assert!(!packs.contains(&pack_p), "phantom pack must be deleted");
@@ -1507,6 +1611,164 @@ mod tests {
             "phantom descriptor must be removed after clean, found {a_entries}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_repack_preserves_sources_when_footer_omits_indexed_blob() -> Result<()> {
+        let (repo, backend) = init_repo().await?;
+        let blob_id = ID::from_content(b"missing");
+        let other_id = ID::from_content(b"other");
+        let (pack_id, mut descriptors) = write_raw_pack(&repo, vec![(other_id, b"other")]).await?;
+        descriptors[0].id = blob_id;
+        repo.index().add_pack(&repo, &pack_id, descriptors).await?;
+        repo.init_pack_saver(2)?;
+        let mut tree = Tree::new(vec![make_node("missing.txt", vec![blob_id])]);
+        let tree_id = tree
+            .save_to_store(repo.clone() as Arc<dyn BlobSaver>)
+            .await?;
+        repo.flush_and_finalize_pack_saver().await?;
+        save_snapshot(&repo, tree_id).await?;
+
+        let unused_id = ID::from_content(b"unused");
+        let (unused_pack, unused_descriptors) =
+            write_raw_pack(&repo, vec![(unused_id, b"unused")]).await?;
+        repo.index()
+            .add_pack(&repo, &unused_pack, unused_descriptors)
+            .await?;
+        repo.index().persist(&repo).await?;
+        let mut plan = super::scan(
+            repo.clone(),
+            0.0,
+            noop_sender(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+        plan.obsolete_packs.insert(pack_id);
+        assert!(plan.unused_packs.contains(&unused_pack));
+        let old_indices = repo.index().ids();
+        backend.clear_history();
+        let error = plan.execute(noop_sender()).await.unwrap_err();
+        assert!(error.to_string().contains("selected blobs"), "{error}");
+        assert!(repo.list_packs().await?.contains(&pack_id));
+        assert!(repo.list_packs().await?.contains(&unused_pack));
+        for index_id in old_indices {
+            assert!(
+                repo.backend()
+                    .path_exists(&repo.get_path(ContentIdType::Index, &index_id))
+                    .await
+            );
+        }
+        assert!(
+            backend
+                .history()
+                .iter()
+                .all(|entry| !matches!(entry.op, BackendOp::Remove(_)))
+        );
+        repo.flush_and_finalize_pack_saver().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_final_index_retains_referenced_obsolete_pack() -> Result<()> {
+        let (repo, backend) = init_repo().await?;
+        let blob_id = ID::from_content(b"referenced");
+        let (pack_id, descriptors) = write_raw_pack(&repo, vec![(blob_id, b"referenced")]).await?;
+        repo.index().add_pack(&repo, &pack_id, descriptors).await?;
+        repo.init_pack_saver(2)?;
+        let mut tree = Tree::new(vec![make_node("file.txt", vec![blob_id])]);
+        let tree_id = tree
+            .save_to_store(repo.clone() as Arc<dyn BlobSaver>)
+            .await?;
+        repo.flush_and_finalize_pack_saver().await?;
+        save_snapshot(&repo, tree_id).await?;
+
+        let mut plan = super::scan(
+            repo.clone(),
+            f32::INFINITY,
+            noop_sender(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+        plan.obsolete_packs.insert(pack_id);
+        backend.clear_history();
+        plan.validate_repacked_index().await?;
+        assert!(!plan.obsolete_packs.contains(&pack_id));
+        plan.delete_obsolete_packs(noop_sender()).await?;
+        assert!(repo.list_packs().await?.contains(&pack_id));
+        assert!(
+            backend
+                .history()
+                .iter()
+                .all(|entry| !matches!(entry.op, BackendOp::Remove(_)))
+        );
+        repo.reload_master_index_with_mode(IndexMode::Lazy(1))
+            .await?;
+        assert_eq!(repo.load_blob(&blob_id).await?, b"referenced");
+        Tree::load_from_repo(repo.as_ref(), &tree_id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_no_repack_rejects_unsafe_deletion_without_removing_files() -> Result<()> {
+        for remove_source in [false, true] {
+            let (repo, backend) = init_repo().await?;
+            let blob_id = ID::from_content(b"referenced");
+            let (pack_id, descriptors) =
+                write_raw_pack(&repo, vec![(blob_id, b"referenced")]).await?;
+            repo.index().add_pack(&repo, &pack_id, descriptors).await?;
+            repo.init_pack_saver(2)?;
+            let mut tree = Tree::new(vec![make_node("file.txt", vec![blob_id])]);
+            let tree_id = tree
+                .save_to_store(repo.clone() as Arc<dyn BlobSaver>)
+                .await?;
+            repo.flush_and_finalize_pack_saver().await?;
+            save_snapshot(&repo, tree_id).await?;
+            let unused_id = ID::from_content(b"unused");
+            let (unused_pack, descriptors) =
+                write_raw_pack(&repo, vec![(unused_id, b"unused")]).await?;
+            repo.index()
+                .add_pack(&repo, &unused_pack, descriptors)
+                .await?;
+            repo.index().persist(&repo).await?;
+            let old_indices = repo.index().ids();
+            let mut plan = super::scan(
+                repo.clone(),
+                f32::INFINITY,
+                noop_sender(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await?;
+            if remove_source {
+                backend
+                    .remove(&repo.get_path(ContentIdType::Pack, &pack_id))
+                    .await?;
+            } else {
+                plan.unused_packs.insert(pack_id);
+            }
+            backend.clear_history();
+            let error = plan.execute(noop_sender()).await.unwrap_err();
+            let expected = if remove_source {
+                "missing pack"
+            } else {
+                "snapshot-referenced pack"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(repo.list_packs().await?.contains(&unused_pack));
+            for index_id in old_indices {
+                assert!(
+                    backend
+                        .path_exists(&repo.get_path(ContentIdType::Index, &index_id))
+                        .await
+                );
+            }
+            assert!(
+                backend
+                    .history()
+                    .iter()
+                    .all(|entry| !matches!(entry.op, BackendOp::Remove(_)))
+            );
+        }
         Ok(())
     }
 

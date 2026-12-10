@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.9.2 (Unreleased)
+
+### Fixed
+
+- `clean` and `repack` persist and validate the final index before deleting old
+  indices or pack files. Cleanup aborts without deleting those files if
+  referenced blobs or packs are missing, or if the final index still points to
+  packs marked unused. Packs still referenced by the validated final index are
+  retained even if they were initially scheduled for repacking.
+- `clean --no-repack` now also prevents repacking duplicate and small packs,
+  rather than only tolerating garbage in partially used packs.
+- `clean --dry-run` reports planned cleanup instead of incorrectly reporting
+  that the repository is already clean when repacking or deletion is needed.
+
 ## v0.9.1 (2026-12-09)
 
 ### Added

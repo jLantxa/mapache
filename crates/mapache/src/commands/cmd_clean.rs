@@ -275,6 +275,12 @@ pub async fn run_with_repo(
                 "{} Repository is already clean — no action needed",
                 "[SUCCESS]".bold().green()
             );
+        } else if report.dry_run {
+            ui::cli::log!(
+                "[DRY RUN] Cleanup would remove {} unused packs and repack {} packs",
+                report.unused_packs,
+                report.obsolete_packs + report.small_packs
+            );
         } else {
             ui::cli::log!(
                 "{} Cleaned repository in {}",
@@ -344,8 +350,11 @@ impl CleanReport {
         self.deleted_bytes as i64 - self.added_bytes as i64
     }
 
-    /// Whether the run neither added nor removed any bytes.
+    /// Whether the run made no changes, or a dry run planned no changes.
     pub fn is_noop(&self) -> bool {
+        if self.dry_run {
+            return self.unused_packs == 0 && self.obsolete_packs == 0 && self.small_packs == 0;
+        }
         self.added_bytes == 0 && self.deleted_bytes == 0
     }
 }
@@ -444,13 +453,14 @@ where
     Ok(report)
 }
 
-/// Effective garbage tolerance as a fraction in `[0.0, 1.0]`.
+/// Effective garbage tolerance as a fraction in `[0.0, 1.0]`, or infinity
+/// when repacking is disabled.
 ///
 /// `--no-repack` tolerates all garbage (nothing is repacked), regardless of the
 /// configured percentage, which matches the CLI's `conflicts_with` semantics.
 pub fn effective_tolerance(no_repack: bool, tolerance: f32) -> f32 {
     if no_repack {
-        1.0
+        f32::INFINITY
     } else {
         tolerance.clamp(0.0, 100.0) / 100.0
     }
@@ -462,9 +472,9 @@ mod tests {
 
     #[test]
     fn effective_tolerance_ignores_percentage_when_no_repack() {
-        assert_eq!(effective_tolerance(true, 0.0), 1.0);
-        assert_eq!(effective_tolerance(true, 50.0), 1.0);
-        assert_eq!(effective_tolerance(true, 100.0), 1.0);
+        assert_eq!(effective_tolerance(true, 0.0), f32::INFINITY);
+        assert_eq!(effective_tolerance(true, 50.0), f32::INFINITY);
+        assert_eq!(effective_tolerance(true, 100.0), f32::INFINITY);
     }
 
     #[test]
@@ -474,6 +484,40 @@ mod tests {
         assert_eq!(effective_tolerance(false, 100.0), 1.0);
         assert_eq!(effective_tolerance(false, 150.0), 1.0);
         assert_eq!(effective_tolerance(false, -10.0), 0.0);
+    }
+
+    #[test]
+    fn dry_run_with_planned_repacking_is_not_noop() {
+        for report in [
+            CleanReport {
+                unused_packs: 1,
+                ..Default::default()
+            },
+            CleanReport {
+                obsolete_packs: 1,
+                ..Default::default()
+            },
+            CleanReport {
+                small_packs: 2,
+                ..Default::default()
+            },
+        ] {
+            assert!(report.is_noop());
+            assert!(
+                !CleanReport {
+                    dry_run: true,
+                    ..report
+                }
+                .is_noop()
+            );
+        }
+        assert!(
+            CleanReport {
+                dry_run: true,
+                ..Default::default()
+            }
+            .is_noop()
+        );
     }
 }
 

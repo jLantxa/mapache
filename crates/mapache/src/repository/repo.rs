@@ -1931,6 +1931,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_missing_locks_dir_is_treated_as_no_locks() -> Result<()> {
+        let auth = make_auth();
+        let backend: Arc<dyn StorageBackend> = Arc::new(MockBackend::new());
+        Repository::init(
+            THIS_REPOSITORY_VERSION,
+            &auth,
+            None,
+            backend.clone(),
+            None,
+            false,
+        )
+        .await?;
+        let (repo, _) =
+            Repository::try_open_unlocked(&auth, None, backend.clone(), TEST_REPO_CONFIG).await?;
+
+        // Simulate a repository left without `locks` (older `sync`, manual
+        // cleanup). Listing it must mean "no locks", not a repository error.
+        backend.remove(Path::new(LOCKS_DIR)).await?;
+        assert!(!backend.is_dir(Path::new(LOCKS_DIR)).await);
+        assert!(repo.get_locks().await?.is_empty());
+
+        // A dry-run open acquires a lock without persisting anything, so it
+        // cannot recreate `locks`; it must still succeed.
+        let dry_repo = repo.for_dry_run().await?;
+        dry_repo.try_acquire_lock_with_retry(true, None).await?;
+        assert!(!backend.is_dir(Path::new(LOCKS_DIR)).await);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_dry_run_repository_is_isolated() -> Result<()> {
         let auth = make_auth();
         let backend: Arc<dyn StorageBackend> = Arc::new(MockBackend::new());

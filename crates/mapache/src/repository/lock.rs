@@ -604,6 +604,15 @@ impl Repository {
     /// Get all locks in the repository. If a lock file cannot be read, decoded
     /// or deserialized, it will be ignored.
     pub async fn get_locks(&self) -> Result<Vec<Lock>> {
+        // An absent `locks` directory means "no locks", not a broken
+        // repository: older `sync` runs (and manual cleanup) can leave it out,
+        // and dry-run backends ignore `create_dir`, so they cannot recreate it.
+        // Treating the missing directory as empty keeps `unlock`, `clean` and
+        // exclusive-lock upgrades working instead of failing at startup.
+        if !self.backend().is_dir(self.locks_path()).await {
+            return Ok(Vec::new());
+        }
+
         let all_lock_paths = self.list_files(ContentIdType::Lock).await?;
 
         let mut locks = Vec::new();

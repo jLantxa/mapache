@@ -6,6 +6,10 @@
 
 - `sync` now creates the target repository's `locks` directory without copying
   source lock files.
+- Commands that inspect locks (`unlock`, `clean`, `repack`, TUI clean) no longer
+  fail on a repository whose `locks` directory is missing: an absent directory
+  is treated as "no locks". This also lets dry-run commands run against such a
+  repository, since a dry-run backend cannot recreate the directory.
 - `clean` and `repack` persist and validate the final index before deleting old
   indices or pack files. Cleanup aborts without deleting those files if
   referenced blobs or packs are missing, or if the final index still points to

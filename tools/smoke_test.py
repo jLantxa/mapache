@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+
 """
 Smoke test for mapache: exercises init, snapshot (full + incremental),
 find, verify, restore, diff, stats, forget, and clean against the
-Linux kernel source tree (~1.6 GB, ~93 k files).
+Linux kernel source tree (~1.6 GB, ~96 k files).
 
 Requirements: Python 3.8+. The mapache binary must be built before running.
 """
@@ -21,9 +22,9 @@ import urllib.request
 from pathlib import Path
 
 
-KERNEL_URL = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.tar.xz"
-KERNEL_TAR = "linux-7.0.tar.xz"
-KERNEL_DIR = "linux-7.0"
+KERNEL_URL = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz"
+KERNEL_TAR = "linux-7.3.tar.xz"
+KERNEL_DIR = "linux-7.3"
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 
@@ -37,6 +38,7 @@ MAPACHE_ENV = {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def run_mapache(
     mapache: str,
@@ -53,9 +55,7 @@ def run_mapache(
     )
 
 
-def run_mapache_captured(
-    mapache: str, args: list[str]
-) -> subprocess.CompletedProcess:
+def run_mapache_captured(mapache: str, args: list[str]) -> subprocess.CompletedProcess:
     """Run and always capture output (for retry after stream failure)."""
     cmd = [str(mapache)] + args
     return subprocess.run(cmd, capture_output=True, text=True, env=MAPACHE_ENV)
@@ -123,11 +123,14 @@ def parse_json_output(stdout: str) -> dict | list | None:
 # Main
 # ---------------------------------------------------------------------------
 
+
 def main():
     default_bin = SCRIPT_DIR / "target" / "release" / "mapache"
     parser = argparse.ArgumentParser(description="Smoke test for mapache")
     parser.add_argument(
-        "--bin", type=Path, default=default_bin,
+        "--bin",
+        type=Path,
+        default=default_bin,
         help="Path to mapache binary (default: target/release/mapache)",
     )
     args = parser.parse_args()
@@ -174,8 +177,7 @@ def main():
             cap = run_mapache_captured(mapache, cmd_args)
             stderr = cap.stderr.strip()
             raise RuntimeError(
-                f"exit code {res.returncode}"
-                + (f": {stderr}" if stderr else "")
+                f"exit code {res.returncode}" + (f": {stderr}" if stderr else "")
             )
         return res
 
@@ -183,14 +185,10 @@ def main():
         """Run a command and return parsed JSON output."""
         res = run_mapache(mapache, cmd_args, check=False)
         if res.returncode != 0:
-            raise RuntimeError(
-                f"exit code {res.returncode}: {res.stderr.strip()}"
-            )
+            raise RuntimeError(f"exit code {res.returncode}: {res.stderr.strip()}")
         data = parse_json_output(res.stdout)
         if data is None:
-            raise RuntimeError(
-                f"no JSON in stdout: {res.stdout[:200]}"
-            )
+            raise RuntimeError(f"no JSON in stdout: {res.stdout[:200]}")
         return data
 
     try:
@@ -316,13 +314,12 @@ def main():
             if not snap1_id or not snap2_id:
                 raise RuntimeError("missing snapshot IDs from previous steps")
             res = run_mapache(
-                mapache, ["diff", snap1_id, snap2_id, "--json"] + r,
+                mapache,
+                ["diff", snap1_id, snap2_id, "--json"] + r,
                 check=False,
             )
             if res.returncode != 0:
-                raise RuntimeError(
-                    f"exit code {res.returncode}: {res.stderr.strip()}"
-                )
+                raise RuntimeError(f"exit code {res.returncode}: {res.stderr.strip()}")
             summary = None
             for line in res.stdout.splitlines():
                 line = line.strip()
@@ -348,7 +345,9 @@ def main():
             if deleted_files != 0:
                 raise RuntimeError(f"expected 0 deleted files, got {deleted_files}")
             if unchanged_files != snap1_new_files:
-                raise RuntimeError(f"expected {snap1_new_files} unchanged files, got {unchanged_files}")
+                raise RuntimeError(
+                    f"expected {snap1_new_files} unchanged files, got {unchanged_files}"
+                )
             # Verify arithmetic: unchanged + new + changed + deleted = snap1_total + new
             total_in_diff = unchanged_files + new_files + changed_files + deleted_files
             if total_in_diff != snap1_new_files + new_files:

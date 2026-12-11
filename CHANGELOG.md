@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.9.3 (Unreleased)
+## v0.9.3 (2026-12-12)
 
 ### Fixed
 

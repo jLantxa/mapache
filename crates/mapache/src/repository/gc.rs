@@ -450,8 +450,8 @@ pub async fn repack_all(
 }
 
 /// Parses the footer of every candidate pack and returns the set of packs that
-/// contain a descriptor whose authoritative copy (per the index) lives
-/// elsewhere, or that list the same blob ID more than once in their own footer.
+/// contain a descriptor whose selected indexed copy lives elsewhere, or that
+/// list the same blob ID more than once in their own footer.
 ///
 /// A legacy TOCTOU race in the blob save path could write the same blob into a
 /// pack footer while the index kept a single reference to a copy in another
@@ -467,6 +467,8 @@ async fn find_packs_with_duplicate_footers(
     let secure_storage = repo.secure_storage();
     let index = repo.index();
     let pos = Arc::new(AtomicU64::new(0));
+    type SelectedCopies = IdMap<ID, Option<(ID, u32)>>;
+    let selected = Arc::new(parking_lot::Mutex::new(SelectedCopies::default()));
 
     let duplicates: IdSet<ID> = futures::stream::iter(pack_ids.iter().copied())
         .map(|pack_id| {
@@ -474,6 +476,7 @@ async fn find_packs_with_duplicate_footers(
             let backend = backend.clone();
             let secure_storage = secure_storage.clone();
             let index = index.clone();
+            let selected = selected.clone();
             let reporter = reporter.clone();
             let pos = pos.clone();
             let shutdown_signal = shutdown_signal.clone();
@@ -512,10 +515,28 @@ async fn find_packs_with_duplicate_footers(
                         continue;
                     }
 
-                    // The authoritative copy per the index lives in another pack
-                    // or at another offset — this descriptor is a phantom.
-                    if let Some(loc) = index.get_checked(&d.id).await?
-                        && (loc.pack_id != pack_id || loc.offset != d.offset)
+                    // Resolve the authoritative indexed copy (newest index
+                    // entry wins, same as normal lookups). Cache per blob ID to
+                    // avoid repeated cold-index loads across packs.
+                    let location = {
+                        let cached = selected.lock().get(&d.id).copied();
+                        match cached {
+                            Some(location) => location,
+                            None => {
+                                let location = index
+                                    .get_checked(&d.id)
+                                    .await?
+                                    .map(|loc| (loc.pack_id, loc.offset));
+                                selected.lock().insert(d.id, location);
+                                location
+                            }
+                        }
+                    };
+
+                    // The authoritative indexed copy lives in another pack or at
+                    // another offset — this descriptor is a phantom.
+                    if let Some(location) = location
+                        && location != (pack_id, d.offset)
                     {
                         has_phantom = true;
                         break;
@@ -744,21 +765,25 @@ impl Plan {
     /// This process inherently removes duplicates by using the MasterIndex merge logic.
     /// Returns the number of blobs re-encoded into new packs.
     async fn repack(&mut self, event_sender: EventSender) -> Result<usize> {
-        // Retain only the authoritative pack for each referenced blob. Obsolete
-        // pack footers can contain phantom copies that are not represented by
-        // the index and must not be submitted for repacking.
+        // Select an indexed source in an obsolete pack only when no indexed
+        // copy will remain in a retained pack.
         let mut repack_blob_packs: IdMap<ID, ID> = IdMap::default();
+        let mut retained_blobs = IdSet::default();
         self.repo
             .index()
             .for_each_id(|id, locator| {
-                if self.referenced_blobs.contains(id)
-                    && self.obsolete_packs.contains(&locator.pack_id)
-                    && locator.blob_type != BlobType::Zero
-                {
-                    repack_blob_packs.insert(*id, locator.pack_id);
+                if self.referenced_blobs.contains(id) && locator.blob_type != BlobType::Zero {
+                    if self.obsolete_packs.contains(&locator.pack_id) {
+                        repack_blob_packs.insert(*id, locator.pack_id);
+                    } else if !self.unused_packs.contains(&locator.pack_id)
+                        && !self.stale_index_packs.contains(&locator.pack_id)
+                    {
+                        retained_blobs.insert(*id);
+                    }
                 }
             })
             .await?;
+        repack_blob_packs.retain(|id, _| !retained_blobs.contains(id));
         let blobs_to_repack = repack_blob_packs.len() as u64;
 
         // Remove unused and obsolete pack entries in one full index rewrite.
@@ -1423,11 +1448,58 @@ mod tests {
             !duplicates.contains(&clean_pack),
             "clean pack was wrongly flagged as duplicate"
         );
+
+        // Cross-pack duplicate: index selects one copy as authoritative.
+        // The other pack's descriptor is a phantom and should be repacked; the
+        // pack holding the authoritative indexed copy must not be flagged.
+        let shared = ID::from_content(b"shared");
+        let (first_pack, descriptors) = write_raw_pack(&repo, vec![(shared, b"shared")]).await?;
+        repo.index()
+            .add_pack(&repo, &first_pack, descriptors)
+            .await?;
+        repo.index().persist(&repo).await?;
+        let (second_pack, descriptors) = write_raw_pack(&repo, vec![(shared, b"shared")]).await?;
+        repo.index()
+            .add_pack(&repo, &second_pack, descriptors)
+            .await?;
+        repo.index().persist(&repo).await?;
+        let selected = repo.index().get_checked(&shared).await?.unwrap().pack_id;
+        let non_selected = if selected == first_pack {
+            second_pack
+        } else {
+            first_pack
+        };
+
+        let duplicates = find_packs_with_duplicate_footers(
+            repo.clone(),
+            &[non_selected].into_iter().collect(),
+            &reporter,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+        assert!(
+            duplicates.contains(&non_selected),
+            "a non-authoritative duplicate descriptor should be repacked"
+        );
+
+        let duplicates = find_packs_with_duplicate_footers(
+            repo.clone(),
+            &[selected].into_iter().collect(),
+            &reporter,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+        assert!(
+            duplicates.is_empty(),
+            "the pack holding the authoritative indexed copy must not be repacked as phantom"
+        );
         Ok(())
     }
 
     /// End-to-end: a referenced pack with duplicate footer descriptors is added
     /// to the GC plan's obsolete set so a run of `clean` repacks and repairs it.
+    /// Also covers a cross-pack phantom where the authoritative copy is in a
+    /// different retained pack: that authoritative pack must not be marked.
     #[tokio::test]
     async fn test_scan_marks_duplicate_pack_as_obsolete() -> Result<()> {
         let (repo, backend) = init_repo().await?;
@@ -1491,63 +1563,6 @@ mod tests {
         Ok(())
     }
 
-    /// End-to-end cross-pack phantom: blob `a`'s authoritative copy is in one
-    /// pack while a second, also-referenced pack still carries a phantom copy of
-    /// `a`. The phantom pack must be repacked; the authoritative pack must not.
-    #[tokio::test]
-    async fn test_scan_marks_cross_pack_phantom_as_obsolete() -> Result<()> {
-        let (repo, _backend) = init_repo().await?;
-
-        repo.init_pack_saver(2)?;
-        let blob_a = repo.encode_and_save_blob(
-            BlobType::Data,
-            WriteContents::Borrowed(b"aaa"),
-            SaveID::CalculateID,
-        )?;
-        let blob_b = repo.encode_and_save_blob(
-            BlobType::Data,
-            WriteContents::Borrowed(b"bbb"),
-            SaveID::CalculateID,
-        )?;
-        let mut tree = Tree::new(vec![
-            make_node("a.txt", vec![blob_a]),
-            make_node("b.txt", vec![blob_b]),
-        ]);
-        let tree_id = tree
-            .save_to_store(repo.clone() as Arc<dyn BlobSaver>)
-            .await?;
-        repo.flush_and_finalize_pack_saver().await?;
-        save_snapshot(&repo, tree_id).await?;
-
-        // Pack P: legit copy of b + phantom copy of a. Pack Q: authoritative a.
-        let (pack_p, desc_p) =
-            write_raw_pack(&repo, vec![(blob_b, b"bbb"), (blob_a, b"aaa")]).await?;
-        let (pack_q, desc_q) = write_raw_pack(&repo, vec![(blob_a, b"aaa")]).await?;
-
-        // Register P first, then Q, so `a`'s index locator resolves to Q.
-        repo.index().add_pack(&repo, &pack_p, desc_p).await?;
-        repo.index().add_pack(&repo, &pack_q, desc_q).await?;
-
-        let plan = super::scan(
-            repo.clone(),
-            0.0,
-            noop_sender(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await?;
-
-        assert!(
-            plan.obsolete_packs.contains(&pack_p),
-            "pack with phantom descriptor must be repacked"
-        );
-        assert!(
-            !plan.obsolete_packs.contains(&pack_q),
-            "pack holding the authoritative copy must not be repacked"
-        );
-
-        Ok(())
-    }
-
     /// Full clean cycle: after the phantom pack is marked obsolete, executing the
     /// plan repacks it and the phantom descriptor disappears from the footers
     /// while the authoritative blob copy keeps loading.
@@ -1566,9 +1581,15 @@ mod tests {
             WriteContents::Borrowed(b"bbb"),
             SaveID::CalculateID,
         )?;
+        let blob_c = ID::from_content(b"ccc");
+        let blob_d = ID::from_content(b"ddd");
+        let blob_e = ID::from_content(b"eee");
         let mut tree = Tree::new(vec![
             make_node("a.txt", vec![blob_a]),
             make_node("b.txt", vec![blob_b]),
+            make_node("c.txt", vec![blob_c]),
+            make_node("d.txt", vec![blob_d]),
+            make_node("e.txt", vec![blob_e]),
         ]);
         let tree_id = tree
             .save_to_store(repo.clone() as Arc<dyn BlobSaver>)
@@ -1582,7 +1603,17 @@ mod tests {
         let (pack_q, desc_q) = write_raw_pack(&repo, vec![(blob_a, b"aaa")]).await?;
         repo.index().add_pack(&repo, &pack_p, desc_p).await?;
         repo.index().add_pack(&repo, &pack_q, desc_q).await?;
-        repo.index().set_index_mode(IndexMode::Lazy(1));
+        repo.index().persist(&repo).await?;
+        let (pack_r, desc_r) =
+            write_raw_pack(&repo, vec![(blob_c, b"ccc"), (blob_d, b"ddd")]).await?;
+        repo.index().add_pack(&repo, &pack_r, desc_r).await?;
+        repo.index().persist(&repo).await?;
+        let (pack_s, desc_s) =
+            write_raw_pack(&repo, vec![(blob_c, b"ccc"), (blob_e, b"eee")]).await?;
+        repo.index().add_pack(&repo, &pack_s, desc_s).await?;
+        repo.index().persist(&repo).await?;
+        repo.reload_master_index_with_mode(IndexMode::Lazy(1))
+            .await?;
 
         let plan = super::scan(
             repo.clone(),
@@ -1592,8 +1623,8 @@ mod tests {
         )
         .await?;
         assert!(
-            plan.obsolete_packs.contains(&pack_p),
-            "precondition: phantom pack must be scheduled for repack"
+            plan.obsolete_packs.contains(&pack_p) || plan.unused_packs.contains(&pack_p),
+            "precondition: phantom pack must be scheduled for removal"
         );
 
         plan.execute(noop_sender()).await?;
@@ -1619,10 +1650,14 @@ mod tests {
         // Both blobs load correctly after the repack.
         assert_eq!(repo.load_blob(&blob_a).await?, b"aaa");
         assert_eq!(repo.load_blob(&blob_b).await?, b"bbb");
+        assert_eq!(repo.load_blob(&blob_c).await?, b"ccc");
+        assert_eq!(repo.load_blob(&blob_d).await?, b"ddd");
+        assert_eq!(repo.load_blob(&blob_e).await?, b"eee");
 
         // Across all remaining footers, `a` appears exactly once.
         let secure_storage = repo.secure_storage();
         let mut a_entries = 0usize;
+        let mut c_entries = 0usize;
         for pack_id in packs {
             let descriptors = Packer::parse_pack_footer(
                 repo.as_ref(),
@@ -1632,10 +1667,15 @@ mod tests {
             )
             .await?;
             a_entries += descriptors.iter().filter(|d| d.id == blob_a).count();
+            c_entries += descriptors.iter().filter(|d| d.id == blob_c).count();
         }
         assert_eq!(
             a_entries, 1,
             "phantom descriptor must be removed after clean, found {a_entries}"
+        );
+        assert_eq!(
+            c_entries, 1,
+            "indexed duplicates must be removed in one clean"
         );
 
         Ok(())

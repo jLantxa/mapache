@@ -175,10 +175,6 @@ pub async fn run_with_repo(
     let tolerance = effective_tolerance(args.no_repack, args.tolerance);
     let dry_run = args.dry_run;
 
-    if !json_output {
-        ui::cli::log!();
-    }
-
     let report = run_scan_and_execute(
         repo,
         tolerance,
@@ -187,7 +183,6 @@ pub async fn run_with_repo(
         cleanup_handler.interrupted.clone(),
         |plan| {
             if !json_output {
-                ui::cli::log!();
                 ui::cli::log!("{}", "Repository scan:".bold());
                 ui::cli::log!(
                     "  {} packs total ({} referenced blobs)",
@@ -230,9 +225,9 @@ pub async fn run_with_repo(
                 } else {
                     ui::cli::log!("  Action: repository is already clean");
                 }
-            }
 
-            ui::cli::log!();
+                ui::cli::log!();
+            }
 
             if dry_run {
                 if !json_output {

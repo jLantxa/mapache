@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.3 (Unreleased)
+
+### Fixed
+
+- `clean` no longer discards referenced blobs when a pack scheduled for removal
+  still carries a duplicate footer entry for a blob whose indexed copy lives in
+  a pack that will be retained. Duplicate detection now resolves each blob
+  against the indexed copy selected among the candidate packs, and repacking
+  skips blobs that remain reachable in a retained pack.
+- The `clean` CLI now starts directly with the repository scan report instead of
+  leading blank lines. `clean --json` also no longer emits a leading blank line.
+
 ## v0.9.2 (2026-12-10)
 
 ### Fixed

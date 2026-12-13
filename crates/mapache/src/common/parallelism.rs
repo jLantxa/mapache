@@ -51,6 +51,24 @@ pub const MIN_MEMORY_BUDGET: u64 = 1;
 /// Slack added to the pack buffer by the packer.
 const PACK_BUFFER_SLACK: u64 = 256 * size::KiB;
 const MIN_VERIFY_CHUNK_SIZE: u64 = 256 * size::KiB;
+#[cfg(all(feature = "mount", unix))]
+/// Conservative memory budget for one mount event loop.
+///
+/// A loop needs a request buffer and transient working space. This is a
+/// planning estimate used to keep the loop count proportional on
+/// memory-constrained hosts; it is not a hard allocation and is deliberately
+/// independent of the FUSE library version.
+const FUSE_LOOP_MEMORY_BUDGET: u64 = 32 * size::MiB;
+
+#[cfg(all(feature = "mount", unix))]
+/// Upper bound on mount event loops.
+///
+/// This matches the ceiling used by mapache's other I/O-heavy pools
+/// (`restore.pack-prefetch`, `loader.segments`, and friends). A read-only mount
+/// gains little from more concurrent requests, and the bound keeps thread and
+/// buffer growth in check when the CPU scale or a CPU-count override asks for
+/// very high parallelism.
+const MAX_FUSE_THREADS: usize = 8;
 /// Largest per-stream decoded budget; keeps a single stream from consuming the
 /// whole Decode group allowance.
 const MAX_RESTORE_DECODED_BUDGET: u64 = 128 * size::MiB;
@@ -878,6 +896,9 @@ pub struct Plan {
     pub stats_footer_concurrency: usize,
     pub stats_analysis_concurrency: usize,
     pub bundle_stream_concurrency: usize,
+    /// Event-loop threads for the mount commands.
+    #[cfg(all(feature = "mount", unix))]
+    pub fuse_threads: usize,
     pub cache_threads: usize,
 
     // Shared layers
@@ -1211,6 +1232,20 @@ impl Plan {
             1,
             16,
         ));
+        // Mount runs alone and is mostly I/O bound. The CPU term gives one loop
+        // per usable CPU, the memory term keeps that proportional on
+        // memory-constrained hosts, and the ceiling matches the other I/O-heavy
+        // pools. None of this depends on a particular FUSE library version.
+        #[cfg(all(feature = "mount", unix))]
+        let fuse_threads = resolver.resolve(SiteSpec::new(
+            Pipeline::Other,
+            BudgetGroup::Other,
+            "mount.threads",
+            1.0,
+            FUSE_LOOP_MEMORY_BUDGET,
+            1,
+            MAX_FUSE_THREADS,
+        ));
         let cache_threads = resolver.resolve(SiteSpec::new(
             Pipeline::Other,
             BudgetGroup::Other,
@@ -1314,6 +1349,8 @@ impl Plan {
             stats_footer_concurrency,
             stats_analysis_concurrency,
             bundle_stream_concurrency,
+            #[cfg(all(feature = "mount", unix))]
+            fuse_threads,
             cache_threads,
             list_dir_concurrency,
             list_all_files_concurrency,
@@ -1324,11 +1361,15 @@ impl Plan {
 
     /// Renders the plan for `mapache config info` and the startup log.
     pub fn summary(&self) -> String {
+        #[cfg(all(feature = "mount", unix))]
+        let mount = format!(" mount={}", self.fuse_threads);
+        #[cfg(not(all(feature = "mount", unix)))]
+        let mount = "";
         format!(
             "snapshot(readers={}, packers={}) restore(prefetch={}, blobs={}, decoded={}, open-files={}) \
              gc(workers={}, packers={}, window={}, tree-fetch={}, snapshots={}, tree-budget={}, delete={}/{}, scans={}/{}) \
              verify(packs={}, chunk={}, batch={}x{}) copy(stream={}, packers={}) sync={} \
-             rebuild-index(scan={}, delete={}) stats(footer={}, analysis={}) bundle={} cache={} \
+             rebuild-index(scan={}, delete={}) stats(footer={}, analysis={}) bundle={} cache={}{} \
              shared(list-dir={}, list-files={}, loader-segments={}, rayon={})",
             self.snapshot_readers,
             self.snapshot_packers,
@@ -1359,6 +1400,7 @@ impl Plan {
             self.stats_analysis_concurrency,
             self.bundle_stream_concurrency,
             self.cache_threads,
+            mount,
             self.list_dir_concurrency,
             self.list_all_files_concurrency,
             self.loader_segment_concurrency,
@@ -1368,7 +1410,7 @@ impl Plan {
 
     /// Renders a multi-line plan breakdown for `mapache config info`.
     pub fn detailed_summary(&self) -> String {
-        format!(
+        let mut out = format!(
             "  Snapshot   readers={}, packers={}\n\
              \x20 Restore    prefetch={}, blobs={}, decoded={}, open-files={}\n\
              \x20 GC         workers={}, packers={}, window={}, tree-fetch={}, snapshots={}, tree-budget={}, delete={}/{}, scans={}/{}\n\
@@ -1378,8 +1420,7 @@ impl Plan {
              \x20 Rebuild    scan={}, delete={}\n\
              \x20 Stats      footer={}, analysis={}\n\
              \x20 Bundle     stream={}\n\
-             \x20 Cache      threads={}\n\
-             \x20 Shared     list-dir={}, list-files={}, loader-segments={}, rayon={}",
+             \x20 Cache      threads={}\n",
             self.snapshot_readers,
             self.snapshot_packers,
             self.restore_pack_prefetch,
@@ -1409,11 +1450,19 @@ impl Plan {
             self.stats_analysis_concurrency,
             self.bundle_stream_concurrency,
             self.cache_threads,
+        );
+        #[cfg(all(feature = "mount", unix))]
+        {
+            out.push_str(&format!("  Mount      threads={}\n", self.fuse_threads));
+        }
+        out.push_str(&format!(
+            "  Shared     list-dir={}, list-files={}, loader-segments={}, rayon={}",
             self.list_dir_concurrency,
             self.list_all_files_concurrency,
             self.loader_segment_concurrency,
             self.rayon_threads,
-        )
+        ));
+        out
     }
 }
 
@@ -1917,6 +1966,33 @@ mod tests {
                 plan.demand.summary()
             );
         }
+    }
+
+    #[cfg(all(feature = "mount", unix))]
+    #[test]
+    fn fuse_threads_scale_with_cpus_and_are_capped() {
+        assert_eq!(build(1, 2, 16).fuse_threads, 1);
+        assert_eq!(build(2, 2, 16).fuse_threads, 2);
+        assert_eq!(build(4, 8, 16).fuse_threads, 4);
+        assert_eq!(build(8, 16, 16).fuse_threads, 8);
+        // The shared I/O-pool ceiling applies on larger hosts.
+        assert_eq!(build(64, 256, 16).fuse_threads, MAX_FUSE_THREADS);
+        assert_eq!(build(128, 512, 16).fuse_threads, MAX_FUSE_THREADS);
+    }
+
+    #[cfg(all(feature = "mount", unix))]
+    #[test]
+    fn fuse_threads_respect_the_memory_budget() {
+        let profile = SystemProfile {
+            logical_cpus: 32,
+            total_memory: 128 * size::MiB,
+            available_memory: 128 * size::MiB,
+            cgroup_cpu_limit: false,
+            cgroup_memory_limit: true,
+        };
+        let plan = Plan::build(&profile, &Policy::default(), DEFAULT_PACK_SIZE, None);
+        // 70% of 128 MiB fits two per-loop budgets, far below the CPU cap.
+        assert_eq!(plan.fuse_threads, 2);
     }
 
     #[test]

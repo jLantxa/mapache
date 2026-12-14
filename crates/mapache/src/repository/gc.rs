@@ -1028,8 +1028,6 @@ async fn get_referenced_blobs_and_packs(
 ) -> Result<(IdSet<ID>, IdSet<ID>, IdSet<ID>)> {
     let reporter = GcReporter(event_sender);
     let referenced_blobs = Arc::new(parking_lot::Mutex::new(IdSet::default()));
-    let referenced_packs = Arc::new(parking_lot::Mutex::new(IdSet::default()));
-    let unresolved_references = Arc::new(parking_lot::Mutex::new(IdSet::default()));
 
     // Budgets concurrent tree deserialization across *all* snapshots at once.
     //
@@ -1056,15 +1054,12 @@ async fn get_referenced_blobs_and_packs(
             let repo = repo.clone();
             let reporter = reporter.clone();
             let referenced_blobs = referenced_blobs.clone();
-            let referenced_packs = referenced_packs.clone();
-            let unresolved_references = unresolved_references.clone();
             let tree_budget = tree_budget.clone();
             let shutdown_signal = shutdown_signal.clone();
 
             async move {
                 check_shutdown(&shutdown_signal)?;
                 let (_snapshot_id, snapshot) = res?;
-                let index = repo.index();
                 let mut stack = vec![snapshot.tree];
 
                 while !stack.is_empty() {
@@ -1075,7 +1070,6 @@ async fn get_referenced_blobs_and_packs(
                             let repo = repo.clone();
                             let reporter = reporter.clone();
                             let referenced_blobs = referenced_blobs.clone();
-                            let referenced_packs = referenced_packs.clone();
                             let tree_budget = tree_budget.clone();
 
                             async move {
@@ -1098,16 +1092,6 @@ async fn get_referenced_blobs_and_packs(
                                     );
                                 }
 
-                                let index = repo.index();
-                                if let Some(locator) = index.get_checked(&tree_id).await? {
-                                    referenced_packs.lock().insert(locator.pack_id);
-                                } else {
-                                    reporter.warning(format!(
-                                        "Snapshot tree {} is referenced but not found in index",
-                                        tree_id
-                                    ));
-                                }
-
                                 // Hold a budget slot for as long as the decoded tree is
                                 // resident. The permit is returned alongside the
                                 // tree so the slot is released only after the
@@ -1119,14 +1103,14 @@ async fn get_referenced_blobs_and_packs(
                                     .map_err(|_| MapacheError::Interrupted)?;
 
                                 let tree = Tree::load_from_repo(repo.as_ref(), &tree_id).await?;
-                                Ok::<_, MapacheError>((Some(tree), Some(permit)))
+                                Ok::<_, MapacheError>((Some((tree_id, tree)), Some(permit)))
                             }
                         })
                         .buffer_unordered(plan.gc_tree_fetch_concurrency);
 
                     while let Some(tree_res) = fetch_stream.next().await {
-                        let (tree, _permit) = tree_res?;
-                        let tree = match tree {
+                        let (item, _permit) = tree_res?;
+                        let (_tree_id, tree) = match item {
                             Some(t) => t,
                             None => continue,
                         };
@@ -1154,21 +1138,6 @@ async fn get_referenced_blobs_and_packs(
                                     GcTaskKind::SearchingReferencedBlobs,
                                     reference_count,
                                 );
-
-                                match index.get_checked(&blob_id).await? {
-                                    Some(locator) if locator.blob_type != BlobType::Zero => {
-                                        referenced_packs.lock().insert(locator.pack_id);
-                                    }
-                                    Some(_) => {}
-                                    None => {
-                                        if unresolved_references.lock().insert(blob_id) {
-                                            reporter.warning(format!(
-                                                "Snapshot-referenced blob {} is missing from the index",
-                                                blob_id.to_short_hex(8)
-                                            ));
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -1189,20 +1158,45 @@ async fn get_referenced_blobs_and_packs(
             )
         })?
         .into_inner();
-    let final_packs = Arc::try_unwrap(referenced_packs)
-        .map_err(|_| {
-            MapacheError::Internal(
-                "internal error: could not unwrap referenced_packs Arc".to_string(),
-            )
-        })?
-        .into_inner();
-    let final_unresolved_references = Arc::try_unwrap(unresolved_references)
-        .map_err(|_| {
-            MapacheError::Internal(
-                "internal error: could not unwrap unresolved_references Arc".to_string(),
-            )
-        })?
-        .into_inner();
+
+    let mut final_packs = IdSet::default();
+    let mut final_unresolved_references = IdSet::default();
+
+    // Resolve referenced blob IDs to pack IDs by scanning indices. This is
+    // sequential and avoids random lazy-index lookups per blob, which can
+    // thrash cold/hot promotion under a small lazy budget.
+    // Keep the last locator seen per ID (for_each_id visits hot indices then
+    // cold indices in load order; within an index the newest entries win in the
+    // same way as the previous per-ID lookup path).
+    let mut seen_indexed: IdMap<ID, BlobType> = IdMap::default();
+    let mut winner_pack: IdMap<ID, ID> = IdMap::default();
+    repo.index()
+        .for_each_id(|id, locator| {
+            if final_blobs.contains(id) {
+                seen_indexed.insert(*id, locator.blob_type);
+                if locator.blob_type != BlobType::Zero {
+                    winner_pack.insert(*id, locator.pack_id);
+                } else {
+                    winner_pack.remove(id);
+                }
+            }
+        })
+        .await?;
+
+    for pack_id in winner_pack.values() {
+        final_packs.insert(*pack_id);
+    }
+
+    // Referenced IDs not present in any index are unresolved.
+    for id in final_blobs.iter() {
+        if !seen_indexed.contains_key(id) {
+            final_unresolved_references.insert(*id);
+            reporter.warning(format!(
+                "Snapshot-referenced blob {} is missing from the index",
+                id.to_short_hex(8)
+            ));
+        }
+    }
 
     reporter.log(format!(
         "Found {} referenced blobs and {} packs",
@@ -1555,6 +1549,25 @@ mod tests {
         )
         .await?;
 
+        eprintln!(
+            "dup_pack={} referenced={} keep_contains={} unused_contains={} obsolete={:?} small_d={:?} small_t={:?}",
+            dup_pack.to_hex(),
+            plan.referenced_packs.contains(&dup_pack),
+            (!plan.unused_packs.contains(&dup_pack)),
+            plan.unused_packs.contains(&dup_pack),
+            plan.obsolete_packs
+                .iter()
+                .map(|id| id.to_hex())
+                .collect::<Vec<_>>(),
+            plan.small_data_packs
+                .iter()
+                .map(|id| id.to_hex())
+                .collect::<Vec<_>>(),
+            plan.small_tree_packs
+                .iter()
+                .map(|id| id.to_hex())
+                .collect::<Vec<_>>()
+        );
         assert!(
             plan.obsolete_packs.contains(&dup_pack),
             "duplicate pack must be scheduled for repack"

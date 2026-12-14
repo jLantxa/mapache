@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.9.4 (2026-12-14)
+
+### Fixed
+
+- `clean` now reloads the master index using the configured index mode instead
+  of forcing lazy mode. This keeps `--index-mode` / configured mode honored
+  during garbage collection.
+- `clean` no longer resolves referenced snapshot blobs with per-blob random
+  index lookups during the reference walk. It collects referenced IDs while
+  walking snapshots and resolves packs with a sequential index scan, avoiding
+  lazy-index promotion/eviction thrashing that could stall `clean` on
+  repositories with cold indices.
+
+### Changed
+
+- Updated `fuser` to v0.20.
+
 ## v0.9.3 (2026-12-12)
 
 ### Fixed

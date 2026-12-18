@@ -11,6 +11,12 @@ pub enum TextInputAction {
     Confirm,
 }
 
+/// A wrapped rendering of the input, plus the visual line holding the cursor.
+pub struct WrappedInput {
+    pub lines: Vec<Line<'static>>,
+    pub cursor_line: usize,
+}
+
 /// Result of handling a filter key event.
 pub enum FilterAction {
     None,
@@ -146,14 +152,41 @@ impl TextInput {
 
     /// Renders the input text as a `Line` with the cursor shown as an underlined character.
     pub fn render_line(&self, prefix: &str) -> Line<'static> {
+        self.render_line_scrolled(prefix, usize::MAX)
+    }
+
+    /// Renders the input text as a `Line` with the cursor shown as an underlined character,
+    /// scrolling horizontally so the cursor stays visible within `max_width` display columns.
+    pub fn render_line_scrolled(&self, prefix: &str, max_width: usize) -> Line<'static> {
         let text = self.text();
         let cursor = self.cursor();
-        let before: String = text.chars().take(cursor).collect();
-        let after: String = text.chars().skip(cursor).collect();
+        let chars: Vec<char> = text.chars().collect();
+        let prefix_width = super::text_width(prefix);
+        let avail = max_width.saturating_sub(prefix_width).max(1);
+
+        // Find a horizontal window [start, end) of chars that keeps the cursor visible.
+        let (start, end) = visible_char_window(&chars, cursor, avail);
+        let cursor_in_window = cursor.saturating_sub(start);
+
+        let before: String = chars
+            [start..start + cursor_in_window.min(chars.len().saturating_sub(start))]
+            .iter()
+            .collect();
+        let after_chars = &chars
+            [start + cursor_in_window.min(chars.len().saturating_sub(start))..end.min(chars.len())];
+        let after: String = after_chars.iter().collect();
+
         let mut spans = vec![Span::styled(
             prefix.to_string(),
             Style::new().fg(crate::ui::tui::theme::THEME.accent),
         )];
+        // Show a left ellipsis when scrolled.
+        if start > 0 {
+            spans.push(Span::styled(
+                "\u{2026}",
+                Style::new().fg(crate::ui::tui::theme::THEME.subtext_dim),
+            ));
+        }
         spans.push(Span::raw(before));
         if after.is_empty() {
             spans.push(Span::styled(" ", Style::default().underlined()));
@@ -163,8 +196,131 @@ impl TextInput {
             spans.push(Span::styled(cursor_char, Style::default().underlined()));
             spans.push(Span::raw(rest));
         }
+        // Show a right ellipsis when there is more text.
+        if end < chars.len() {
+            spans.push(Span::styled(
+                "\u{2026}",
+                Style::new().fg(crate::ui::tui::theme::THEME.subtext_dim),
+            ));
+        }
         Line::from(spans)
     }
+
+    /// Renders the input as wrapped lines, with the cursor shown as an underlined
+    /// character. The cursor can be on a continuation line once text exceeds the
+    /// available width.
+    pub fn render_wrapped(&self, prefix: &str, max_width: usize) -> WrappedInput {
+        let text = self.text();
+        let cursor = self.cursor();
+        let chars: Vec<char> = text.chars().collect();
+        let prefix_width = super::text_width(prefix);
+        let content_width = max_width.saturating_sub(prefix_width).max(1);
+
+        // Build logical lines with the cursor marker embedded. Newlines in the
+        // input start a new logical line; typing cannot introduce one today, but
+        // prefilled values may contain them.
+        let mut logical: Vec<Vec<(char, bool)>> = Vec::new();
+        let mut current: Vec<(char, bool)> = Vec::new();
+        for (i, &c) in chars.iter().enumerate() {
+            if c == '\n' {
+                logical.push(std::mem::take(&mut current));
+            } else {
+                current.push((c, i == cursor));
+            }
+        }
+        if cursor >= chars.len() {
+            current.push((' ', true));
+        }
+        logical.push(current);
+
+        let mut lines = Vec::new();
+        let mut cursor_line = 0usize;
+        for logical_line in &logical {
+            let mut row: Vec<(char, bool)> = Vec::new();
+            let mut used = 0usize;
+            for &(c, is_cursor) in logical_line {
+                let cw = if is_cursor {
+                    super::char_width(c).max(1)
+                } else {
+                    super::char_width(c)
+                };
+                if !row.is_empty() && used + cw > content_width {
+                    lines.push(Self::wrap_line(&row, prefix, lines.is_empty()));
+                    row.clear();
+                    used = 0;
+                }
+                if is_cursor {
+                    cursor_line = lines.len();
+                }
+                row.push((c, is_cursor));
+                used += cw;
+            }
+            lines.push(Self::wrap_line(&row, prefix, lines.is_empty()));
+        }
+
+        WrappedInput { lines, cursor_line }
+    }
+
+    fn wrap_line(row: &[(char, bool)], prefix: &str, is_first: bool) -> Line<'static> {
+        let mut spans = vec![Span::styled(
+            if is_first {
+                prefix.to_string()
+            } else {
+                " ".repeat(super::text_width(prefix))
+            },
+            Style::new().fg(crate::ui::tui::theme::THEME.accent),
+        )];
+        let mut plain = String::new();
+        for &(c, is_cursor) in row {
+            if is_cursor {
+                if !plain.is_empty() {
+                    spans.push(Span::raw(std::mem::take(&mut plain)));
+                }
+                spans.push(Span::styled(c.to_string(), Style::default().underlined()));
+            } else {
+                plain.push(c);
+            }
+        }
+        if !plain.is_empty() {
+            spans.push(Span::raw(plain));
+        }
+        Line::from(spans)
+    }
+}
+
+fn visible_char_window(chars: &[char], cursor: usize, avail: usize) -> (usize, usize) {
+    let avail = avail.max(1);
+    let cursor = cursor.min(chars.len());
+    let widths: Vec<usize> = chars.iter().map(|&c| super::char_width(c)).collect();
+
+    let rendered_width = |start: usize, end: usize| {
+        let mut width = if start > 0 { 1 } else { 0 }; // leading ellipsis
+        width += widths[start..cursor.min(end)].iter().sum::<usize>();
+        if cursor < end {
+            width += widths[cursor].max(1); // underlined cursor glyph
+        } else {
+            width += 1; // blank cursor cell at end of input
+        }
+        if cursor + 1 < end {
+            width += widths[cursor + 1..end].iter().sum::<usize>();
+        }
+        if end < chars.len() {
+            width += 1; // trailing ellipsis
+        }
+        width
+    };
+
+    // Start with the smallest window that contains the cursor, then grow it to
+    // the left and right while the rendered line still fits.
+    let mut start = cursor;
+    let mut end = (cursor + 1).min(chars.len());
+    while start > 0 && rendered_width(start - 1, end) <= avail {
+        start -= 1;
+    }
+    while end < chars.len() && rendered_width(start, end + 1) <= avail {
+        end += 1;
+    }
+    (start, end)
 }
 
 impl Default for TextInput {
@@ -337,6 +493,35 @@ mod tests {
         assert_eq!(input.cursor(), 0);
         input.cursor_left(); // no-op at 0
         assert_eq!(input.cursor(), 0);
+    }
+
+    #[test]
+    fn text_input_render_scrolled_shows_both_ends() {
+        let input = TextInput::with_text("0123456789".into());
+        let line = input.render_line_scrolled("> ", 8);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            rendered.contains('\u{2026}'),
+            "missing ellipsis: {rendered}"
+        );
+    }
+
+    #[test]
+    fn text_input_render_wrapped_breaks_long_text() {
+        let input = TextInput::with_text("0123456789".into());
+        let wrapped = input.render_wrapped("> ", 7);
+        assert!(wrapped.lines.len() > 1, "expected wrapping");
+    }
+
+    #[test]
+    fn visible_char_window_keeps_cursor_visible() {
+        let chars: Vec<char> = "abcdef".chars().collect();
+        let (start, end) = visible_char_window(&chars, 3, 4);
+        assert!(
+            start <= 3 && 3 < end,
+            "window {start}..{end} must contain cursor"
+        );
+        assert!(end - start <= 4);
     }
 
     // ── FilterState ─────────────────────────────────────────────

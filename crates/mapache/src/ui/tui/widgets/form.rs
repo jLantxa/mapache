@@ -1,10 +1,10 @@
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::Style,
     text::{Line, Span, Text},
-    widgets::{Cell, Paragraph, Row, Table},
+    widgets::{Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table},
 };
 
 use crate::ui::tui::{
@@ -696,9 +696,96 @@ impl Form {
             ]);
             frame.render_widget(Paragraph::new(line), message_area);
         }
+
+        self.render_edit_modal(frame, area);
     }
 
-    fn render_rows(&self) -> Vec<Row<'_>> {
+    fn render_edit_modal(&self, frame: &mut Frame, area: Rect) {
+        if !self.editing {
+            return;
+        }
+        let Some(field) = self.fields.get(self.focus) else {
+            return;
+        };
+
+        let (title, input, hint) = match &field.field_type {
+            FormFieldType::Text(input) => (
+                format!(" {} ", field.label),
+                input,
+                "Enter confirm · Esc close",
+            ),
+            FormFieldType::MultiSelect(_) => {
+                let Some(input) = self.multi_edit.as_ref() else {
+                    return;
+                };
+                (
+                    format!(" Add to {} ", field.label),
+                    input,
+                    "Enter add · Esc cancel · Backspace removes last",
+                )
+            }
+            FormFieldType::Number(_) => return,
+            _ => return,
+        };
+
+        // Fixed-size box: it never grows with the value or the terminal. Only
+        // clamped down when the terminal is smaller than the preferred size.
+        let popup_width = 60u16.min(area.width.saturating_sub(4).max(1));
+        let popup_height = 7u16.min(area.height);
+        let vertical_padding = if popup_height >= 5 { 1 } else { 0 };
+
+        let inner_width = popup_width.saturating_sub(4).max(1) as usize;
+        let wrapped = input.render_wrapped("> ", inner_width);
+
+        let popup_area = super::centered_rect(area, popup_width, popup_height);
+
+        let block = Block::default()
+            .style(Style::new().bg(theme::THEME.bg))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(theme::THEME.accent))
+            .title(Span::styled(title, theme::THEME.header))
+            .title_alignment(Alignment::Center)
+            .padding(Padding::new(1, 1, vertical_padding, vertical_padding));
+
+        let inner = block.inner(popup_area);
+        frame.render_widget(Clear, popup_area);
+        frame.render_widget(block, popup_area);
+
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        let hint_height = 1.min(inner.height.saturating_sub(1));
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(hint_height)])
+            .split(inner);
+
+        let visible_lines = chunks[0].height as usize;
+        let start_line = wrapped
+            .cursor_line
+            .saturating_sub(visible_lines.saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(
+                wrapped.lines
+                    [start_line..start_line + visible_lines.min(wrapped.lines.len() - start_line)]
+                    .to_vec(),
+            )
+            .style(Style::new().fg(theme::THEME.file_fg)),
+            chunks[0],
+        );
+
+        if hint_height > 0 {
+            let hint_line = Line::from(Span::styled(
+                hint,
+                Style::new().fg(theme::THEME.subtext_dim),
+            ));
+            frame.render_widget(Paragraph::new(hint_line), chunks[1]);
+        }
+    }
+
+    fn render_rows(&self, area_width: u16) -> Vec<Row<'_>> {
         let focus_style = Style::default().fg(theme::THEME.green);
         let text_style = Style::default().fg(theme::THEME.file_fg);
 
@@ -729,12 +816,15 @@ impl Form {
 
             let value_cell = match &field.field_type {
                 FormFieldType::Text(input) => {
-                    let text = if input.text().is_empty() {
+                    let value = input.text();
+                    let text = if value.is_empty() {
                         Span::styled("(empty)", theme::THEME.footer)
                     } else if focused {
-                        Span::styled(input.text(), focus_style)
+                        let max = area_width.saturating_sub(self.label_width as u16 + 6) as usize;
+                        Span::styled(super::truncate_with_ellipsis(value, max), focus_style)
                     } else {
-                        Span::styled(input.text(), text_style)
+                        let max = area_width.saturating_sub(self.label_width as u16 + 6) as usize;
+                        Span::styled(super::truncate_with_ellipsis(value, max), text_style)
                     };
                     Cell::from(text)
                 }
@@ -806,7 +896,7 @@ impl Form {
     }
 
     fn render_table(&self, frame: &mut Frame, area: Rect, title: &str) {
-        let rows = self.render_rows();
+        let rows = self.render_rows(area.width);
 
         // On short terminals only render the window of rows that fits, shifted
         // so the focused field stays visible. Rows are uniformly one line tall.
@@ -937,6 +1027,29 @@ mod tests {
         // TextInput Esc stops editing but doesn't clear the buffer —
         // the form treats this as Edited (field value changed)
         assert_eq!(f.get_text_by_label("Name"), Some("defaultz"));
+    }
+
+    #[test]
+    fn text_editing_renders_modal() {
+        let mut f = make_form();
+        f.handle_key(KeyCode::Enter); // edit Text
+        let text = test_support::render_text(80, 12, |frame| {
+            f.render(frame, frame.area(), "Options");
+        });
+        assert!(text.contains("Name"), "title missing: {text}");
+        assert!(text.contains("Enter confirm"), "hint missing: {text}");
+        assert!(text.contains("default"), "value missing: {text}");
+    }
+
+    #[test]
+    fn multiselect_editing_renders_add_modal() {
+        let mut f = Form::new(vec![FormField::list("Paths:", vec!["/backup".into()])], 10);
+        f.handle_key(KeyCode::Enter);
+        let text = test_support::render_text(80, 12, |frame| {
+            f.render(frame, frame.area(), "Snapshot");
+        });
+        assert!(text.contains("Paths:"), "title missing: {text}");
+        assert!(text.contains("Enter add"), "hint missing: {text}");
     }
 
     #[test]

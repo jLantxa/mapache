@@ -977,6 +977,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
     #[tokio::test]
     async fn test_unreadable_cache_entry_is_self_healed() -> Result<()> {
         let mock = Arc::new(MockBackend::new());
@@ -1050,6 +1051,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
     #[tokio::test]
     async fn test_tampered_cache_entry_is_served_as_optimization() -> Result<()> {
         let mock = Arc::new(MockBackend::new());

@@ -80,29 +80,6 @@ RUN mkdir -p /opt/macosx-sdks && \
 ENV SDKROOT=/opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk
 ENV MACOSX_DEPLOYMENT_TARGET=10.12
 
-# Download macFUSE library headers (for FUSE/mount support on macOS).
-# The actual dylib is resolved at runtime via macFUSE on the host —
-# we use -Wl,-undefined,dynamic_lookup so the linker doesn't need it.
-RUN curl -L https://github.com/macfuse/library/archive/refs/heads/master.tar.gz \
-  -o /tmp/library.tar.gz && \
-  tar -xzf /tmp/library.tar.gz -C /opt && \
-  mv /opt/library-master /opt/macfuse-library && \
-  mkdir -p /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/include/fuse && \
-  cp /opt/macfuse-library/include/fuse*.h /opt/macfuse-library/include/cuse*.h /opt/macfuse-library/include/ulockmgr*.h \
-  /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/include/fuse/ && \
-  mkdir -p /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/lib/pkgconfig && \
-  sed "s|@prefix@|/opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk|; \
-  s|@exec_prefix@|\${prefix}|; \
-  s|@libdir@|\${exec_prefix}/usr/lib|; \
-  s|@includedir@|\${prefix}/usr/include|; \
-  s|@VERSION@|2.6.0|; \
-  s|-lfuse|-Wl,-undefined,dynamic_lookup|; \
-  s|-pthread||; \
-  s|@libfuse_libs@||" \
-  /opt/macfuse-library/fuse.pc.in \
-  > /opt/macosx-sdks/MacOSX${MACOSX_SDK_VERSION}.sdk/usr/lib/pkgconfig/fuse.pc && \
-  rm -rf /tmp/library.tar.gz /opt/macfuse-library
-
 # Download Android NDK (for Bionic C headers/linker; used directly via CC/LINKER env vars)
 RUN curl -L "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip && \
   echo "${NDK_SHA1}  /tmp/ndk.zip" | sha1sum -c && \

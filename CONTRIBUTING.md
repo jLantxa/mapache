@@ -121,10 +121,10 @@ flags, and features, while using host-appropriate tools where needed.
 
 ### Feature Flags
 
-- `mount` (default) — FUSE mount support (Unix). To build with it on macOS
-  you need macFUSE installed (`brew install --cask macfuse`); Linux needs
-  no headers to build — only the `fuse3` package at runtime, when using
-  `mount`.
+- `mount` (default) — FUSE mount support (Unix). FUSE is only needed at
+  runtime to mount: Linux uses the `fuse3` package (`fusermount`), macOS
+  needs macFUSE (`brew install --cask macfuse`). No FUSE headers are needed
+  to build.
 
 ```bash
 cargo build --no-default-features   # without mount

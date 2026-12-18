@@ -97,12 +97,12 @@ build dependencies. To install a specific version:
 cargo install mapache --version x.y.z
 ```
 
-> **macOS:** the `mount` feature needs FUSE on your machine, which is up
-> to you to install — `brew install --cask macfuse`. This is the same deal
-> as Linux, where mounting needs the system's `fuse3` package. macFUSE is
-> required both to build and to run; without it, install without mount:
-> `cargo install mapache --no-default-features`. The pre-built binaries
-> include `mount` and only need macFUSE at runtime.
+> **macOS:** the `mount` feature needs macFUSE at runtime, which is up to
+> you to install — `brew install --cask macfuse`. This is the same deal as
+> Linux, where mounting needs the system's `fuse3` package. Building needs
+> no FUSE headers; to install without mount, use
+> `cargo install mapache --no-default-features`. Pre-built binaries include
+> `mount` and likewise only need FUSE at runtime.
 
 ### Build from Source
 
@@ -125,9 +125,9 @@ make release-static
 ### Feature Flags
 
 - `mount` (default) — FUSE mount support (Unix). FUSE is a user-provided
-  prerequisite: Linux needs the `fuse3` package (the `fusermount` helper
-  is used at runtime); macOS needs macFUSE (`brew install --cask macfuse`),
-  both to build and to run.
+  runtime prerequisite: Linux needs the `fuse3` package (the `fusermount`
+  helper); macOS needs macFUSE (`brew install --cask macfuse`). Building
+  needs no FUSE headers.
 
 To build without FUSE:
 

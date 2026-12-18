@@ -47,7 +47,7 @@ rust-s3 = { version = "0.39", default-features = false, features = [
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.54", features = [
+tokio = { version = "1.55", features = [
   "rt",
   "rt-multi-thread",
   "macros",
@@ -68,7 +68,7 @@ zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 # fuser is vibecoded since v0.19 so we must be cautious about upgrading.
-fuser = { version = "=0.20.0", optional = true, default-features = false }
+fuser = { version = "=0.23.0", optional = true, default-features = false }
 xattr = "1.7"
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]

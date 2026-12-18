@@ -129,12 +129,10 @@ portable static binary, run `make release-static` or use Option 1.
 Official release binaries are built with the pinned Docker image using
 `python3 tools/docker/build.py --ref <version>`.
 
-> **FUSE / mount:** `mount` is enabled by default on Unix. The FUSE support is
-> a system prerequisite: Linux needs the `fuse3` package (uses `fusermount` at
-> runtime); macOS needs macFUSE to build and run
-> (`brew install --cask macfuse`). Pre-built binaries (Option 1) include
-> `mount` and only need FUSE at runtime. To build without it, use
-> `--no-default-features`.
+> **FUSE / mount:** `mount` is enabled by default on Unix. FUSE is a runtime
+> prerequisite: Linux needs the `fuse3` package (uses `fusermount`); macOS
+> needs macFUSE (`brew install --cask macfuse`) to mount. Building needs no
+> FUSE headers. To build without the feature, use `--no-default-features`.
 
 ### Quick Start
 

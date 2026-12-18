@@ -356,6 +356,12 @@ impl<L: BlobLoader + ?Sized + 'static> Filesystem for MapacheFS<L> {
         _req: &Request,
         _config: &mut KernelConfig,
     ) -> std::result::Result<(), std::io::Error> {
+        // fuser asks Linux for FUSE_ASYNC_DIO and FUSE_SETXATTR_EXT by
+        // default. We leave those defaults alone: this mount is read-only and
+        // `read()` is stateless (it replies by offset), so large direct reads
+        // arriving together or out of order are safe. If a future change adds
+        // write state, opt out with `_config.remove_capabilities(
+        // InitFlags::FUSE_ASYNC_DIO)`.
         tracing::debug!(target: "fuse", "FUSE filesystem initialized");
         self.initialized.store(true, Ordering::SeqCst);
         self.rt_handle.block_on(async {

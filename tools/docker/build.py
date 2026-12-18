@@ -213,7 +213,7 @@ def _target_rustflags(t: Target) -> str:
     """Rust flags for a target.
 
     On top of the flags declared in the targets file, macOS cross builds use
-    dynamic lookup for macFUSE, whose dylib only exists on the host.
+    dynamic lookup for dylibs provided by the host at runtime.
     """
     parts: list[str] = []
     if t.platform == "darwin":
@@ -246,9 +246,6 @@ def build_target(t: Target, release_type: bool = False, dry_run: bool = False,
         shlex.quote(arg)
         for arg in ["sh", "/build-target.sh", t.triple, _target_rustflags(t), t.feat_args, t.tool]
     )
-    if t.platform == "darwin":
-        build_cmd = 'export PKG_CONFIG_PATH="$SDKROOT/usr/lib/pkgconfig"; ' + build_cmd
-
     docker_args = [
         docker, "run", "--rm",
         "-v", f"{PROJECT_ROOT}:/mapache{vol_flags}",

@@ -6,8 +6,11 @@ use serde::Serialize;
 
 use crate::{
     backend::new_backend_with_prompt,
-    commands::{GlobalArgs, ToExitCode, cleanup::CleanupHandler, with_repository_lock},
-    common::{ContentIdType, ID, defaults::SHORT_SNAPSHOT_ID_LEN, error::MapacheError},
+    commands::{
+        GlobalArgs, ToExitCode, UseSnapshot, cleanup::CleanupHandler, find_use_snapshot,
+        with_repository_lock,
+    },
+    common::{ID, defaults::SHORT_SNAPSHOT_ID_LEN, error::MapacheError},
     fs::tree::{NodeDiff, create_diff_stream},
     repository::snapshot::DiffCounts,
     ui::{
@@ -44,15 +47,17 @@ impl ToExitCode for DiffError {
 #[clap(
     about = "Show differences between snapshots",
     long_about = "Show the differences between two snapshots.\n\n\
-        Takes the source and target snapshot IDs (or prefixes) and reports which\n\
-        nodes were added, changed, or removed between them."
+        Takes the source and target snapshots (an ID, a prefix, or `latest`)\n\
+        and reports which nodes were added, changed, or removed between them."
 )]
 pub struct CmdArgs {
-    #[arg(value_parser)]
-    pub source_snapshot_id: String,
+    /// Source snapshot (ID, prefix, or `latest`)
+    #[arg(value_parser = clap::value_parser!(UseSnapshot))]
+    pub source: UseSnapshot,
 
-    #[arg(value_parser)]
-    pub target_snapshot_id: String,
+    /// Target snapshot (ID, prefix, or `latest`)
+    #[arg(value_parser = clap::value_parser!(UseSnapshot))]
+    pub target: UseSnapshot,
 }
 
 pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), DiffError> {
@@ -73,28 +78,24 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), DiffErr
 
             repo.reload_master_index().await?;
 
-            let (src_id, _) = repo
-                .find(ContentIdType::Snapshot, &args.source_snapshot_id)
+            let (src_id, src_snap) = find_use_snapshot(repo.clone(), &args.source)
                 .await
-                .map_err(|e| {
+                .map_err(|e| DiffError::SnapshotNotFound(format!("{}: {}", args.source, e.inner())))?
+                .ok_or_else(|| {
                     DiffError::SnapshotNotFound(format!(
-                        "{}: {}",
-                        args.source_snapshot_id,
-                        e.inner()
+                        "{}: no snapshots found",
+                        args.source
                     ))
                 })?;
-            let (tgt_id, _) = repo
-                .find(ContentIdType::Snapshot, &args.target_snapshot_id)
+            let (tgt_id, tgt_snap) = find_use_snapshot(repo.clone(), &args.target)
                 .await
-                .map_err(|e| {
+                .map_err(|e| DiffError::SnapshotNotFound(format!("{}: {}", args.target, e.inner())))?
+                .ok_or_else(|| {
                     DiffError::SnapshotNotFound(format!(
-                        "{}: {}",
-                        args.target_snapshot_id,
-                        e.inner()
+                        "{}: no snapshots found",
+                        args.target
                     ))
                 })?;
-            let src_snap = repo.load_snapshot(&src_id, None).await?;
-            let tgt_snap = repo.load_snapshot(&tgt_id, None).await?;
 
             let mut stream = create_diff_stream(repo.clone(), src_snap.tree, tgt_snap.tree).await?;
 

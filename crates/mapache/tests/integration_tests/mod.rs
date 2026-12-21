@@ -911,6 +911,7 @@ impl LogBuilder {
                 all: false,
                 compact: false,
                 tags_str: None,
+                last: None,
             },
         }
     }

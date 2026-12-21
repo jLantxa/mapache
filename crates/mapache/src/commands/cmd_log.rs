@@ -67,6 +67,10 @@ pub struct CmdArgs {
     /// Only consider snapshots with tags: tag[,tag,...]
     #[arg(long = "tags", value_parser)]
     pub tags_str: Option<String>,
+
+    /// Show only the last N snapshots
+    #[arg(short = 'n', long = "last", value_parser = crate::commands::parse_positive_usize)]
+    pub last: Option<usize>,
 }
 
 const LOG_MSG: &str = "log";
@@ -150,6 +154,11 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), LogErro
             }
             snapshots_sorted
                 .sort_unstable_by(|a, b| a.snapshot.timestamp.cmp(&b.snapshot.timestamp));
+
+            if let Some(last) = args.last {
+                let keep = snapshots_sorted.len().saturating_sub(last);
+                snapshots_sorted.drain(..keep);
+            }
 
             if snapshots_sorted.is_empty() {
                 ui::cli::log!("No snapshots found");

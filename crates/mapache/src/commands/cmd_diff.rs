@@ -58,6 +58,10 @@ pub struct CmdArgs {
     /// Target snapshot (ID, prefix, or `latest`)
     #[arg(value_parser = clap::value_parser!(UseSnapshot))]
     pub target: UseSnapshot,
+
+    /// Show only the summary tables, not the per-file diff
+    #[arg(long)]
+    pub summary: bool,
 }
 
 pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), DiffError> {
@@ -119,60 +123,62 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), DiffErr
                         continue;
                     }
                 };
-                let path_display = if node.is_dir() {
-                    path.to_string_lossy().blue().bold()
-                } else {
-                    path.display().to_string().normal()
-                };
+                if !args.summary {
+                    let path_display = if node.is_dir() {
+                        path.to_string_lossy().blue().bold()
+                    } else {
+                        path.display().to_string().normal()
+                    };
 
-                let symbol = match &diff_type {
-                    NodeDiff::New => "+".bold().green(),
-                    NodeDiff::Deleted => "-".bold().red(),
-                    NodeDiff::Changed => {
-                        let (s_node, t_node) = match (source.as_ref(), target.as_ref()) {
-                            (Some(s), Some(t)) => (&s.node, &t.node),
-                            _ => {
-                                tracing::warn!(target: "diff", "Source or target node missing in Changed diff for {}", path.display());
-                                continue;
+                    let symbol = match &diff_type {
+                        NodeDiff::New => "+".bold().green(),
+                        NodeDiff::Deleted => "-".bold().red(),
+                        NodeDiff::Changed => {
+                            let (s_node, t_node) = match (source.as_ref(), target.as_ref()) {
+                                (Some(s), Some(t)) => (&s.node, &t.node),
+                                _ => {
+                                    tracing::warn!(target: "diff", "Source or target node missing in Changed diff for {}", path.display());
+                                    continue;
+                                }
+                            };
+                            if s_node.node_type != t_node.node_type {
+                                "T".bold().purple()
+                            } else if s_node.blobs != t_node.blobs {
+                                "M".bold().yellow()
+                            } else {
+                                "m".bold().cyan()
                             }
-                        };
-                        if s_node.node_type != t_node.node_type {
-                            "T".bold().purple()
-                        } else if s_node.blobs != t_node.blobs {
-                            "M".bold().yellow()
-                        } else {
-                            "m".bold().cyan()
                         }
-                    }
-                    NodeDiff::Unchanged => "U".bold().white(),
-                };
+                        NodeDiff::Unchanged => "U".bold().white(),
+                    };
 
-                if diff_type != NodeDiff::Unchanged {
-                    ui::cli::log!("{}  {}", symbol, path_display);
-                } else if let (Some(s_node), Some(t_node)) =
-                    (source.as_ref().map(|sn| &sn.node), target.as_ref().map(|sn| &sn.node))
-                    && s_node.blobs != t_node.blobs
-                {
-                    ui::cli::log!("{}  {}", "?".bold().white().on_red(), path.display());
-                }
-
-                if global_args.json {
-                    #[derive(Serialize)]
-                    struct DiffEntryMsg<'a> {
-                        path: String,
-                        diff_type: &'a str,
-                        is_dir: bool,
+                    if diff_type != NodeDiff::Unchanged {
+                        ui::cli::log!("{}  {}", symbol, path_display);
+                    } else if let (Some(s_node), Some(t_node)) =
+                        (source.as_ref().map(|sn| &sn.node), target.as_ref().map(|sn| &sn.node))
+                        && s_node.blobs != t_node.blobs
+                    {
+                        ui::cli::log!("{}  {}", "?".bold().white().on_red(), path.display());
                     }
-                    ui::json::emit_static("diff", &DiffEntryMsg {
-                        path: path.to_string_lossy().to_string(),
-                        diff_type: match &diff_type {
-                            NodeDiff::New => "new",
-                            NodeDiff::Deleted => "deleted",
-                            NodeDiff::Changed => "changed",
-                            NodeDiff::Unchanged => "unchanged",
-                        },
-                        is_dir: node.is_dir(),
-                    });
+
+                    if global_args.json {
+                        #[derive(Serialize)]
+                        struct DiffEntryMsg<'a> {
+                            path: String,
+                            diff_type: &'a str,
+                            is_dir: bool,
+                        }
+                        ui::json::emit_static("diff", &DiffEntryMsg {
+                            path: path.to_string_lossy().to_string(),
+                            diff_type: match &diff_type {
+                                NodeDiff::New => "new",
+                                NodeDiff::Deleted => "deleted",
+                                NodeDiff::Changed => "changed",
+                                NodeDiff::Unchanged => "unchanged",
+                            },
+                            is_dir: node.is_dir(),
+                        });
+                    }
                 }
 
                 counts.increment(node.is_dir(), &diff_type);

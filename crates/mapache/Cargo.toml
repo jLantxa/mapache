@@ -27,7 +27,6 @@ crossterm = "0.29"
 futures = "0.3"
 indicatif = "0.18"
 jiff = { version = "1.1", features = ["serde"] }
-libc = { version = "0.2" }
 mapache-chunker = { version = "0.3.2", path = "../chunker" }
 parking_lot = "0.13"
 percent-encoding = "2.3"
@@ -67,6 +66,7 @@ zeroize = { version = "1.9", features = ["derive"] }
 zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 # fuser is vibecoded since v0.19 so we must be cautious about upgrading.
 fuser = { version = "=0.23.0", optional = true, default-features = false }
 xattr = "1.7"

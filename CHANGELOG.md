@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `diff` accepts `latest` as a source or target snapshot selector.
+- `log` supports `-n`/`--last <N>` to show only the most recent snapshots.
+- `diff` supports `--summary` to show only the summary tables.
+
+### Changed
+
+- The TUI edit prompt for text and multi-select fields now uses a fixed-size
+  wrapped modal with the controls on the last line.
+- Updated `fuser` to v0.23.0 and dropped the libfuse/macFUSE build
+  requirements. FUSE is now a runtime-only prerequisite for mounting.
+
+### Fixed
+
+- Fixed clippy warnings in cache tests on Windows.
+
 ## v0.9.4 (2026-12-14)
 
 ### Fixed

@@ -313,10 +313,9 @@ impl SftpConnection {
         known_hosts: Option<PathBuf>,
         auth_method: &AuthMethod,
     ) -> Result<Self> {
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(30)),
-            ..Default::default()
-        });
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(30));
+        let config = Arc::new(config);
 
         let handler = MapacheSftpHandler {
             host: host.to_string(),

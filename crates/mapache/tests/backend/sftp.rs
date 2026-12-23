@@ -208,14 +208,13 @@ impl TestServer {
             .context("OpenSSH public key has no key material")?
             .to_string();
 
-        let config = Arc::new(russh::server::Config {
-            // Keep handshakes instant in tests.
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            inactivity_timeout: None,
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        // Keep handshakes instant in tests.
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        config.inactivity_timeout = None;
+        config.keys = vec![host_key];
+        let config = Arc::new(config);
 
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await

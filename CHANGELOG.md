@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Windows filesystem mounting through WinFsp for repositories and bundles.
 - `diff` accepts `latest` as a source or target snapshot selector.
 - `log` supports `-n`/`--last <N>` to show only the most recent snapshots.
 - `diff` supports `--summary` to show only the summary tables.
@@ -17,6 +18,9 @@
 
 ### Fixed
 
+- FUSE and WinFsp resolve symlink targets only within their snapshot; absolute
+  paths are mapped relative to that snapshot's source root, and missing or
+  external targets remain dangling.
 - Fixed clippy warnings in cache tests on Windows.
 
 ## v0.9.4 (2026-12-14)

@@ -1,4 +1,4 @@
-pub use crate::mount::fuse::fs::MapacheFS;
+pub use crate::mount::MapacheFS;
 
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -12,7 +12,7 @@ use crate::{
         defaults::DEFAULT_FUSE_STASH_CACHE_SIZE_MIB, error::MapacheError, time, traits::BlobLoader,
     },
     fs,
-    mount::fuse::fs::MountOptions,
+    mount::MountOptions,
     ui::{self, cli::color::Colorize},
     utils::size,
 };
@@ -49,8 +49,9 @@ impl ToExitCode for MountError {
     long_about = "Mount a repository or a .mapache bundle as a read-only file system,\n\
         making snapshots browsable through the OS file explorer.\n\n\
         Pass a mount point as the positional argument. Use --bundle to force\n\
-        mounting a bundle file, --allow-other to let other users access the\n\
-        mount, and --metadata-only to avoid loading file contents. Linux only."
+        mounting a bundle file and --metadata-only to avoid loading file contents.\n\
+        On Linux/macOS this uses FUSE (--allow-other lets other users access\n\
+        the mount); on Windows it uses WinFsp."
 )]
 pub struct CmdArgs {
     /// Mount point
@@ -62,6 +63,7 @@ pub struct CmdArgs {
     pub bundle: bool,
 
     /// Allow other users to access the mount
+    #[cfg(unix)]
     #[arg(long, value_parser, default_value_t = false)]
     pub allow_other: bool,
 
@@ -88,9 +90,38 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), MountEr
             "cache-size-mib must be a non-negative finite number".to_string(),
         ));
     }
-    let actual_mountpoint = args.mountpoint.clone();
+    let canonical_mountpoint = fs::get_absolute_normalized_path(&args.mountpoint)?;
+    let actual_mountpoint = canonical_mountpoint.clone();
+    #[cfg(windows)]
+    let created_mountpoint = false;
+    #[cfg(not(windows))]
     let mut created_mountpoint = false;
 
+    #[cfg(windows)]
+    {
+        if fs::path_exists(&actual_mountpoint).await {
+            return Err(MountError::MountFailed(
+                "WinFsp requires a mountpoint path that does not already exist; it creates the directory itself"
+                    .to_string(),
+            ));
+        }
+        if !args.create_mountpoint {
+            return Err(MountError::MountFailed(
+                "mountpoint doesn't exist; use --create-mountpoint to let WinFsp create it"
+                    .to_string(),
+            ));
+        }
+        if !actual_mountpoint
+            .parent()
+            .is_some_and(std::path::Path::is_dir)
+        {
+            return Err(MountError::MountFailed(
+                "parent directory of the mountpoint must already exist".to_string(),
+            ));
+        }
+    }
+
+    #[cfg(not(windows))]
     if !fs::path_exists(&actual_mountpoint).await {
         if args.create_mountpoint {
             std::fs::create_dir_all(&actual_mountpoint).map_err(|e| {
@@ -107,8 +138,6 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), MountEr
             "mountpoint must be a directory".to_string(),
         ));
     }
-
-    let canonical_mountpoint = fs::get_absolute_normalized_path(&actual_mountpoint)?;
 
     // Check if we are mounting a standalone bundle file
     let is_bundle = args.bundle || {
@@ -135,6 +164,7 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), MountEr
             cleanup_handler.add_lock(lock_handle);
             repo.reload_master_index().await?;
 
+            #[cfg(unix)]
             let allow_other = args.allow_other;
             let metadata_only = args.metadata_only;
             let data_cache_size = (args.data_cache_size_mib * size::MiB as f32) as u64;
@@ -149,6 +179,7 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), MountEr
                     None,
                     mp,
                     MountOptions {
+                        #[cfg(unix)]
                         allow_other,
                         metadata_only,
                         data_cache_size,
@@ -195,6 +226,7 @@ async fn mount_bundle(
     );
 
     let data_cache_size = (args.data_cache_size_mib * size::MiB as f32) as u64;
+    #[cfg(unix)]
     let allow_other = args.allow_other;
     let metadata_only = args.metadata_only;
     let mp_clone = mountpoint.to_path_buf();
@@ -206,6 +238,7 @@ async fn mount_bundle(
             Some(root_tree_id),
             mp,
             MountOptions {
+                #[cfg(unix)]
                 allow_other,
                 metadata_only,
                 data_cache_size,

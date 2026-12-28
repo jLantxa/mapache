@@ -35,6 +35,30 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+  clippy-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Run clippy (includes Windows-only mount code)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  clippy-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Run clippy (includes macOS-only mount code)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
   deny:
     runs-on: ubuntu-latest
     steps:

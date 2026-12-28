@@ -31,7 +31,7 @@ pub mod restorer;
 pub mod ui;
 pub mod utils;
 
-#[cfg(all(feature = "mount", unix))]
+#[cfg(feature = "mount")]
 pub(crate) mod mount;
 
 #[cfg(test)]

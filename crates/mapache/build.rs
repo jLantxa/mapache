@@ -27,6 +27,18 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=MAPACHE_BUILD_TYPE");
 
+    // Enable delay-loading of winfsp-x64.dll (or the arch-specific WinFsp DLL)
+    // so the binary runs on Windows without WinFsp installed until `mount` is
+    // used. No-op flags are emitted only for Windows targets.
+    if target_os() == "windows" {
+        winfsp::build::winfsp_link_delayload();
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            // Test harnesses may omit all WinFsp imports, making MSVC's
+            // delay-load warning (LNK4199) expected and noisy.
+            println!("cargo:rustc-link-arg=/IGNORE:4199");
+        }
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let git_dir = find_git_dir(&manifest_dir);
 
@@ -50,6 +62,10 @@ fn main() {
         if release { "release" } else { "dev" }
     );
     println!("cargo:rustc-env=MAPACHE_VERSION={version}");
+}
+
+fn target_os() -> String {
+    env::var("CARGO_CFG_TARGET_OS").unwrap_or_default()
 }
 
 fn find_git_dir(start: &Path) -> Option<PathBuf> {

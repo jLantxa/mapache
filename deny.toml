@@ -27,6 +27,7 @@ allow = [
   # pulled in by rust-s3's TLS support (tokio-rustls-tls-ring).
   "MPL-2.0",
   "CDLA-Permissive-2.0",
+  "LGPL-3.0-only",
 ] # Trimmed to exactly the licenses the current dependency graph requires.
 # Each entry is load-bearing: removing any one makes `cargo deny check licenses`
 # fail. `unused-allowed-license = "deny"` keeps it that way.

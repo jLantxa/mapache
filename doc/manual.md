@@ -20,7 +20,7 @@
 12. [Maintenance](#12-maintenance)
 13. [Security & Key Management](#13-security--key-management)
 14. [Bundle Files](#14-bundle-files)
-15. [FUSE Mount](#15-fuse-mount)
+15. [Filesystem Mounts](#15-filesystem-mounts)
 16. [Snapshot Lifecycle](#16-snapshot-lifecycle)
 17. [Terminal User Interface](#17-terminal-user-interface)
 18. [Shell Completions](#18-shell-completions)
@@ -50,9 +50,10 @@ Key properties:
 - **Snapshots** — Every backup is a point-in-time snapshot. Snapshots are
   logically independent (no "full vs. incremental" chain) but share underlying
   data blobs.
-- **Portable** — Single self-contained binary with no runtime dependencies
-  (statically linked on Linux and Windows; macOS binaries link Apple's system
-  libraries).
+- **Portable** — Single self-contained binary (statically linked on Linux and
+  Windows; macOS binaries link Apple's system libraries). Regular commands
+  need no extra runtime dependencies; Windows mounting additionally requires
+  WinFsp.
 - **Backends** — Local filesystem, SFTP, and S3-compatible object storage.
 - **Verifiable** — Built-in integrity verification at every level.
 
@@ -97,12 +98,20 @@ build dependencies. To install a specific version:
 cargo install mapache --version x.y.z
 ```
 
-> **macOS:** the `mount` feature needs macFUSE at runtime, which is up to
-> you to install — `brew install --cask macfuse`. This is the same deal as
-> Linux, where mounting needs the system's `fuse3` package. Building needs
-> no FUSE headers; to install without mount, use
-> `cargo install mapache --no-default-features`. Pre-built binaries include
-> `mount` and likewise only need FUSE at runtime.
+> **Mounting prerequisites:** Linux needs the `fuse3` package at runtime;
+> macOS needs macFUSE (`brew install --cask macfuse`); Windows needs the WinFsp
+> driver and runtime DLL (`winget install WinFsp.WinFsp` or
+> <https://winfsp.dev/rel/>). Mapache loads the DLL only when the `mount`
+> command is invoked. Building needs neither FUSE headers nor the WinFsp SDK. To
+> install without mount, use `cargo install mapache --no-default-features`.
+> Pre-built binaries include `mount` and require the platform driver only
+> when mounting.
+>
+> FUSE and WinFsp resolve symlinks only to entries present in the linked
+> snapshot.
+> Absolute targets are mapped relative to that snapshot's source root; targets
+> outside the snapshot or absent from it remain dangling. Relative symlinks are
+> confined to the same snapshot as well.
 
 ### Build from Source
 
@@ -124,12 +133,14 @@ make release-static
 
 ### Feature Flags
 
-- `mount` (default) — FUSE mount support (Unix). FUSE is a user-provided
-  runtime prerequisite: Linux needs the `fuse3` package (the `fusermount`
-  helper); macOS needs macFUSE (`brew install --cask macfuse`). Building
-  needs no FUSE headers.
+- `mount` (default) — Filesystem mounting: FUSE on Unix and WinFsp on Windows.
+  At runtime, Linux needs the `fuse3` package (`fusermount`), macOS needs
+  macFUSE (`brew install --cask macfuse`), and Windows needs the WinFsp driver
+  and runtime DLL. The DLL is loaded only for the `mount` command; building
+  needs neither FUSE headers nor the WinFsp SDK. Official Android builds
+  disable `mount`.
 
-To build without FUSE:
+To build without mount support:
 
 ```bash
 cargo build --release --no-default-features
@@ -1653,7 +1664,7 @@ Blobs already present in the repository are skipped, making this efficient for
 cross-repo transfers. Each imported snapshot appears in `log` with a description
 recording which bundle file it came from.
 
-### Mount a Bundle (FUSE, Unix only)
+### Mount a Bundle (`mount` feature)
 
 ```bash
 mapache bundle -m bundle.mapache /mnt/bundle
@@ -1673,7 +1684,7 @@ Bundle-specific options:
 | `--ecc <0-100>` | Enable Reed-Solomon ECC with given overhead percentage |
 | `--calibrate-kdf` | Benchmark Argon2id parameters for this hardware (slow; use once) |
 | `-c, --create` | Create mountpoint if it does not exist (mount mode) |
-| `--allow-other` | Allow other users to access the mount |
+| `--allow-other` | Allow other users to access the mount (Unix only) |
 | `--metadata-only` | Display file listing without loading contents |
 | `--cache-size-mib <MIB>` | Data cache size (default: 256 MiB, mount mode) |
 
@@ -1682,9 +1693,9 @@ from the repository password. Only bundle format v2 is supported.
 
 ---
 
-## 15. FUSE Mount
+## 15. Filesystem Mounts
 
-### Mount a Repository (Unix only, `mount` feature)
+### Mount a Repository (`mount` feature)
 
 ```bash
 mapache mount /mnt/backup -r <URL>
@@ -1694,8 +1705,21 @@ mapache mount /mnt/backup -r <URL> --create-mountpoint
 mapache mount /mnt/backup -r <URL> --cache-size-mib 128
 ```
 
-Mounts the entire repository as a FUSE filesystem. All snapshots are listed at
-the root; each snapshot directory contains the backed-up files.
+Mounts the entire repository as a filesystem. Unix uses FUSE and Windows uses
+WinFsp. All snapshots are listed at the root; each snapshot directory contains
+the backed-up files.
+
+#### Windows (WinFsp)
+
+Install the WinFsp driver and runtime DLL first (`winget install WinFsp.WinFsp`
+or <https://winfsp.dev/rel/>). WinFsp manages the mountpoint directory itself:
+it must **not** already exist, its parent directory must already exist, and
+`-c`/`--create-mountpoint` is required. The directory is removed on unmount.
+
+```powershell
+mapache mount C:\mnt\backup -r <URL> -c
+mapache mount C:\mnt\backup -r <URL> --metadata-only -c
+```
 
 ### Mount a Bundle
 
@@ -1705,13 +1729,15 @@ mapache mount /mnt/bundle -r bundle.mapache -b  # Force bundle mode
 ```
 
 If the repository path has a `.mapache` extension, mapache auto-detects it as a bundle.
+The `--allow-other` option is available on Unix only; Windows mounts use WinFsp
+and do not expose this FUSE option.
 
 ### Mount Options
 
 | Flag | Description |
 |---|---|
-| `--allow-other` | Allow other users to access the mount |
-| `-c, --create-mountpoint` | Create the mountpoint if it does not exist |
+| `--allow-other` | Allow other users to access the mount (Unix only) |
+| `-c, --create-mountpoint` | Create the mountpoint if it does not exist (required on Windows) |
 | `--metadata-only` | List files without loading their contents |
 | `--cache-size-mib <MIB>` | Internal data cache size (default: 64 MiB for repos, 256 MiB for bundles) |
 
@@ -2294,7 +2320,7 @@ mapache bundle -m <INPUT.mapache> <MOUNTPOINT> [OPTIONS]
   -x, --extract           Extract mode
   -i, --import            Import mode: one or more bundle files (requires -r)
   --export-snapshot <SNAPSHOT>  Export mode: export snapshot (latest, prefix, or ID; requires -r)
-  -m, --mount             Mount mode (FUSE, Unix only)
+  -m, --mount             Mount mode (FUSE on Unix, WinFsp on Windows)
   -o, --output <PATH>     Bundle file (-b, --export-snapshot) or destination (-x)
   -e, --exclude <GLOB>    Exclude patterns (bundle mode; **/ spans directories)
   --as-root               Use a single directory as the bundle root (bundle mode)
@@ -2302,19 +2328,19 @@ mapache bundle -m <INPUT.mapache> <MOUNTPOINT> [OPTIONS]
   --ecc <0-100>           Enable Reed-Solomon ECC with given overhead percentage
   --calibrate-kdf         Benchmark Argon2id parameters for this hardware (create mode)
   -c, --create            Create mountpoint (mount mode)
-  --allow-other           Allow other users (mount mode)
+  --allow-other           Allow other users (mount mode, Unix only)
   --metadata-only         Don't load file contents (mount mode)
   --cache-size-mib <MIB>  Data cache size (mount mode, default: 256)
 ```
 
 ### `mapache mount`
 
-Mount repository or bundle as FUSE filesystem (Unix only).
+Mount repository or bundle as a filesystem (FUSE on Unix, WinFsp on Windows).
 
 ```
 mapache mount <MOUNTPOINT> -r <URL>
   -b, --bundle            Force bundle mount
-  --allow-other           Allow other users
+  --allow-other           Allow other users (Unix only)
   -c, --create-mountpoint Create mountpoint if missing
   --metadata-only         Don't load file contents
   --cache-size-mib <MIB>  Data cache size (default: 64)

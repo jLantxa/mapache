@@ -78,17 +78,28 @@ sysinfo = "0.40"
 tikv-jemallocator = "0.8"
 
 [target.'cfg(windows)'.dependencies]
+# WinFsp itself is a runtime-only prerequisite (driver + DLL), not needed at
+# build time thanks to the bundled import library.
+winfsp = { version = "0.13", optional = true }
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_IO",
+  "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
+  "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
+
+[build-dependencies]
+# Provides `winfsp_link_delayload()` for the delay-loaded WinFsp DLL linkage.
+# On non-Windows build hosts the crate compiles to just this helper.
+winfsp = "0.13"
 
 [dev-dependencies]
 anyhow = "1.0"
@@ -108,4 +119,5 @@ tempfile = "3.27"
 
 [features]
 default = ["mount"]
-mount = ["fuser"]   #FUSE for mount command on unix
+# FUSE on Unix, WinFsp on Windows; both are runtime-only prerequisites.
+mount = ["dep:fuser", "dep:winfsp"]

@@ -62,7 +62,7 @@ before opening the PR. I may ask you to explain or modify your approach.
 CI runs the following, so please run them locally before opening a PR:
 
 ```bash
-# All tests (Linux/Windows, same as CI)
+# All tests (Linux/Windows, same as CI; default features include mount)
 cargo test --locked
 
 # macOS: build without the FUSE `mount` feature
@@ -121,10 +121,11 @@ flags, and features, while using host-appropriate tools where needed.
 
 ### Feature Flags
 
-- `mount` (default) — FUSE mount support (Unix). FUSE is only needed at
-  runtime to mount: Linux uses the `fuse3` package (`fusermount`), macOS
-  needs macFUSE (`brew install --cask macfuse`). No FUSE headers are needed
-  to build.
+- `mount` (default) — Filesystem mounting: FUSE on Unix and WinFsp on Windows.
+  At runtime, Linux needs the `fuse3` package (`fusermount`), macOS needs
+  macFUSE (`brew install --cask macfuse`), and Windows needs the WinFsp driver
+  and runtime DLL. The DLL is loaded only for the `mount` command; WinFsp SDK
+  headers are not needed to build. Official Android builds disable `mount`.
 
 ```bash
 cargo build --no-default-features   # without mount

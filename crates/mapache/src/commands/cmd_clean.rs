@@ -441,6 +441,25 @@ pub fn effective_tolerance(no_repack: bool, tolerance: f32) -> f32 {
     }
 }
 
+#[derive(Serialize)]
+struct CleanOutput {
+    total_packs: usize,
+    referenced_blobs: usize,
+    referenced_packs: usize,
+    unused_packs: usize,
+    obsolete_packs: usize,
+    small_packs: usize,
+    stale_packs: usize,
+    tolerated_packs: usize,
+    unresolved_references: usize,
+
+    added_bytes: u64,
+    deleted_bytes: u64,
+
+    net_freed_bytes: i64,
+    duration_secs: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,23 +517,4 @@ mod tests {
             .is_noop()
         );
     }
-}
-
-#[derive(Serialize)]
-struct CleanOutput {
-    total_packs: usize,
-    referenced_blobs: usize,
-    referenced_packs: usize,
-    unused_packs: usize,
-    obsolete_packs: usize,
-    small_packs: usize,
-    stale_packs: usize,
-    tolerated_packs: usize,
-    unresolved_references: usize,
-
-    added_bytes: u64,
-    deleted_bytes: u64,
-
-    net_freed_bytes: i64,
-    duration_secs: f64,
 }

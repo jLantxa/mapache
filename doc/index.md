@@ -37,7 +37,9 @@ mapache restore --target /tmp/restore -r /path/to/repo
 - **Backends** — Local filesystem, SFTP, and S3-compatible object storage.
 - **Terminal UI** — Interactive TUI with dashboard, snapshot and restore wizards, file explorer, and diff viewer.
 - **Bundles** — Self-contained encrypted `.mapache` files for transfer or cold storage.
-- **FUSE mount** — Browse snapshot contents as a mounted filesystem (Unix).
+- **Filesystem mounts** — Browse snapshots and bundles through FUSE on Unix
+  or WinFsp on Windows. Mounting requires the platform driver at runtime;
+  ordinary commands do not.
 - **Retention policies** — Hourly, daily, weekly, monthly and yearly rules. Filter by host and tag.
 - **Multi-client** — Non-exclusive locking allows multiple hosts to back up to the same repository.
 - **Portable** — Linux, macOS, Windows and Android. Single self-contained binary for each platform (statically linked on Linux and Windows).

@@ -48,11 +48,10 @@ Readers reject unknown values instead of guessing. See the
   work in flight; a small one stays inside its limits. The automatic budget is
   70% of available memory, and explicit overrides are available when you know
   better.
-- **Zero-config operation:** single self-contained release binary with
-  no runtime dependencies (statically linked on Linux and Windows; macOS
-  binaries link Apple's system libraries). Point it at a directory and
-  run. Binaries built from source with `cargo build` link your system's
-  libraries instead.
+- **Zero-config operation:** single self-contained release binary (statically
+  linked on Linux and Windows; macOS binaries link Apple's system libraries).
+  Regular commands need no extra runtime dependencies. Windows mounting
+  additionally requires WinFsp.
 - **Backends:** local filesystem, SFTP, and S3-compatible object storage.
 - **Restore with control:** filter by path or glob pattern, sync mode
   preserves metadata and permissions. Coalesced reads for efficient
@@ -71,8 +70,8 @@ Readers reject unknown values instead of guessing. See the
 - **Terminal UI:** interactive TUI with dashboard, snapshot and restore
   wizards, file explorer, diff viewer, command palette, and search across
   snapshots.
-- **FUSE mount:** browse snapshot contents and bundle files as a mounted
-  filesystem (Unix).
+- **Filesystem mounts:** browse snapshot contents and bundle files through
+  FUSE on Unix or WinFsp on Windows.
 - **Portable:** Linux, macOS, Windows and Android — single binary for each
   platform.
 
@@ -129,10 +128,15 @@ portable static binary, run `make release-static` or use Option 1.
 Official release binaries are built with the pinned Docker image using
 `python3 tools/docker/build.py --ref <version>`.
 
-> **FUSE / mount:** `mount` is enabled by default on Unix. FUSE is a runtime
-> prerequisite: Linux needs the `fuse3` package (uses `fusermount`); macOS
-> needs macFUSE (`brew install --cask macfuse`) to mount. Building needs no
-> FUSE headers. To build without the feature, use `--no-default-features`.
+> **Mount feature:** `mount` is enabled by default. Unix uses FUSE: Linux needs
+> the `fuse3` package (with `fusermount`) and macOS needs macFUSE
+> (`brew install --cask macfuse`) at runtime. Windows uses WinFsp
+> (`winget install WinFsp.WinFsp` or <https://winfsp.dev/rel/>); the mountpoint
+> must not already exist and `-c`/`--create-mountpoint` is required because
+> WinFsp creates and removes the directory itself. Mapache loads the DLL only
+> when `mount` is invoked, and building does not require the WinFsp SDK. The
+> official Android build disables this feature. Use `--no-default-features` to
+> build without mounts.
 
 ### Quick Start
 

@@ -47,10 +47,10 @@ use crate::{
     utils::{self, collections::IdSet, format_size_binary, rate_estimator::RateEstimator},
 };
 
-#[cfg(all(feature = "mount", unix))]
+#[cfg(feature = "mount")]
 use crate::{
     fs::path_exists,
-    mount::fuse::fs::{MapacheFS, MountOptions},
+    mount::{MapacheFS, MountOptions},
     utils::size,
 };
 
@@ -161,7 +161,7 @@ fn make_transfer_progress_bar(
 }
 
 #[derive(Args, Debug, Clone)]
-#[cfg_attr(not(all(feature = "mount", unix)), derive(Default))]
+#[cfg_attr(not(feature = "mount"), derive(Default))]
 #[clap(
     about = "Create, extract, mount or transfer .mapache bundle files",
     group = ArgGroup::new("mode").required(true).args(&["bundle", "extract", "export_snapshot", "import"]),
@@ -183,8 +183,8 @@ pub struct CmdArgs {
     #[arg(short = 'i', long, group = "mode")]
     pub import: bool,
 
-    /// Mount mode: mount a bundle as a filesystem (FUSE)
-    #[cfg(all(feature = "mount", unix))]
+    /// Mount mode: mount a bundle as a filesystem
+    #[cfg(feature = "mount")]
     #[arg(short, long, group = "mode")]
     pub mount: bool,
 
@@ -214,8 +214,8 @@ pub struct CmdArgs {
     #[clap(long, value_parser = clap::value_parser!(u32).range(0..=100))]
     pub ecc: Option<u32>,
 
-    /// Create mountpoint if it does not exist (mount mode only, passes to mount -c)
-    #[cfg(all(feature = "mount", unix))]
+    /// Create mountpoint if it does not exist (mount mode only; WinFsp creates it on Windows)
+    #[cfg(feature = "mount")]
     #[arg(short, long, default_value_t = false)]
     pub create: bool,
 
@@ -225,12 +225,12 @@ pub struct CmdArgs {
     pub allow_other: bool,
 
     /// Display files but do not load contents (mount mode only)
-    #[cfg(all(feature = "mount", unix))]
+    #[cfg(feature = "mount")]
     #[arg(long, default_value_t = false)]
     pub metadata_only: bool,
 
     /// Max size of internal data cache in MiB (mount mode only)
-    #[cfg(all(feature = "mount", unix))]
+    #[cfg(feature = "mount")]
     #[arg(long = "cache-size-mib", default_value_t = 256.0)]
     pub data_cache_size_mib: f32,
 
@@ -242,7 +242,7 @@ pub struct CmdArgs {
     pub calibrate_kdf: bool,
 }
 
-#[cfg(all(feature = "mount", unix))]
+#[cfg(feature = "mount")]
 impl Default for CmdArgs {
     fn default() -> Self {
         Self {
@@ -257,6 +257,7 @@ impl Default for CmdArgs {
             as_root: None,
             readers: None,
             create: false,
+            #[cfg(unix)]
             allow_other: false,
             metadata_only: false,
             data_cache_size_mib: 256.0,
@@ -1261,7 +1262,7 @@ async fn run_import(global: &GlobalArgs, args: &CmdArgs) -> Result<(), BundleErr
     Ok(())
 }
 
-#[cfg(all(feature = "mount", unix))]
+#[cfg(feature = "mount")]
 async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
     tracing::info!(target: "bundle", "Starting bundle mount command (bundle={:?})", args.input[0]);
     if args.input.len() != 2 {
@@ -1272,9 +1273,37 @@ async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
     let bundle = &args.input[0];
     let mountpoint = &args.input[1];
 
-    let actual_mountpoint = mountpoint.clone();
+    let canonical_mountpoint = get_absolute_normalized_path(mountpoint)?;
+    let actual_mountpoint = canonical_mountpoint.clone();
+    #[cfg(windows)]
+    let created_mountpoint = false;
+    #[cfg(not(windows))]
     let mut created_mountpoint = false;
 
+    #[cfg(windows)]
+    {
+        if path_exists(&actual_mountpoint).await {
+            return Err(BundleError::BundleFailed(
+                "WinFsp requires a mountpoint path that does not already exist; it creates the directory itself"
+                    .to_string(),
+            ));
+        }
+        if !args.create {
+            return Err(BundleError::BundleFailed(
+                "mountpoint doesn't exist. use -c to let WinFsp create it.".to_string(),
+            ));
+        }
+        if !actual_mountpoint
+            .parent()
+            .is_some_and(std::path::Path::is_dir)
+        {
+            return Err(BundleError::BundleFailed(
+                "parent directory of the mountpoint must already exist".to_string(),
+            ));
+        }
+    }
+
+    #[cfg(not(windows))]
     if !path_exists(&actual_mountpoint).await {
         if args.create {
             std::fs::create_dir_all(&actual_mountpoint)?;
@@ -1290,8 +1319,6 @@ async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
         ));
     }
 
-    let canonical_mountpoint = get_absolute_normalized_path(&actual_mountpoint)?;
-
     let reader = open_bundle_with_retry(bundle, &args.internal_password)?;
     let root_tree_id = reader.trailer.root_tree;
     let loader: Arc<dyn BlobLoader> = Arc::new(reader);
@@ -1304,6 +1331,7 @@ async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
     );
 
     let data_cache_size = (args.data_cache_size_mib * size::MiB as f32) as u64;
+    #[cfg(unix)]
     let allow_other = args.allow_other;
     let metadata_only = args.metadata_only;
     let mp_clone = canonical_mountpoint.clone();
@@ -1316,6 +1344,7 @@ async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
             Some(root_tree_id),
             mp,
             MountOptions {
+                #[cfg(unix)]
                 allow_other,
                 metadata_only,
                 data_cache_size,
@@ -1333,15 +1362,14 @@ async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
     Ok(())
 }
 
-#[cfg(not(all(feature = "mount", unix)))]
+#[cfg(not(feature = "mount"))]
 async fn run_mount(_args: &CmdArgs) -> Result<(), BundleError> {
     Err(BundleError::BundleFailed(
-        "Mount mode requires FUSE support on Unix systems. Compile with the 'mount' feature."
-            .to_string(),
+        "Mount mode requires the 'mount' feature.".to_string(),
     ))
 }
 
-#[cfg(all(feature = "mount", unix))]
+#[cfg(feature = "mount")]
 pub(crate) async fn run_mount_loop<F, E>(
     mountpoint: &std::path::Path,
     cleanup_handler: CleanupHandler,

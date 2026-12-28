@@ -16,7 +16,7 @@ pub mod cmd_init;
 pub mod cmd_key;
 pub mod cmd_log;
 pub mod cmd_ls;
-#[cfg(all(feature = "mount", unix))]
+#[cfg(feature = "mount")]
 pub mod cmd_mount;
 pub mod cmd_rebuild_index;
 pub mod cmd_recall;
@@ -113,7 +113,7 @@ pub enum Command {
     Key(WithGlobal<cmd_key::CmdArgs>),
     Log(WithGlobal<cmd_log::CmdArgs>),
     Ls(WithGlobal<cmd_ls::CmdArgs>),
-    #[cfg(all(feature = "mount", unix))]
+    #[cfg(feature = "mount")]
     Mount(WithGlobal<cmd_mount::CmdArgs>),
     RebuildIndex(WithGlobal<cmd_rebuild_index::CmdArgs>),
     Recall(WithGlobal<cmd_recall::CmdArgs>),
@@ -839,7 +839,7 @@ pub async fn parse_and_run() -> i32 {
         Command::Key(cmd) => (resolve_global(&cmd.global, &config), Command::Key(cmd)),
         Command::Log(cmd) => (resolve_global(&cmd.global, &config), Command::Log(cmd)),
         Command::Ls(cmd) => (resolve_global(&cmd.global, &config), Command::Ls(cmd)),
-        #[cfg(all(feature = "mount", unix))]
+        #[cfg(feature = "mount")]
         Command::Mount(cmd) => (resolve_global(&cmd.global, &config), Command::Mount(cmd)),
         Command::RebuildIndex(cmd) => (
             resolve_global(&cmd.global, &config),
@@ -939,7 +939,7 @@ pub async fn parse_and_run() -> i32 {
             .await
             .map_err(CmdError::new),
         Command::Ls(cmd) => cmd_ls::run(&global, &cmd.args).await.map_err(CmdError::new),
-        #[cfg(all(feature = "mount", unix))]
+        #[cfg(feature = "mount")]
         Command::Mount(cmd) => cmd_mount::run(&global, &cmd.args)
             .await
             .map_err(CmdError::new),

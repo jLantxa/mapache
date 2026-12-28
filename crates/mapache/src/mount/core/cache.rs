@@ -13,14 +13,14 @@ use crate::{
 };
 
 /// A cache for `Tree` objects that uses a Least Recently Used (LRU) eviction policy.
-pub(super) struct TreeCache<L: BlobLoader + ?Sized> {
+pub(crate) struct TreeCache<L: BlobLoader + ?Sized> {
     loader: Arc<L>,
     capacity: usize,
     inner: Mutex<Lru<ID, Tree>>,
 }
 
 impl<L: BlobLoader + ?Sized> TreeCache<L> {
-    pub(super) fn new(loader: Arc<L>, capacity: usize) -> Self {
+    pub(crate) fn new(loader: Arc<L>, capacity: usize) -> Self {
         Self {
             loader,
             capacity,
@@ -28,16 +28,16 @@ impl<L: BlobLoader + ?Sized> TreeCache<L> {
         }
     }
 
-    pub(super) async fn load(&self, id: &ID) -> Result<Arc<Tree>> {
+    pub(crate) async fn load(&self, id: &ID) -> Result<Arc<Tree>> {
         {
             let mut inner = self.inner.lock();
             if let Some(value) = inner.record_hit(id) {
-                tracing::trace!(target: "fuse", "TreeCache HIT: {}", id.to_short_hex(8));
+                tracing::trace!(target: "mount", "TreeCache HIT: {}", id.to_short_hex(8));
                 return Ok(value);
             }
         }
 
-        tracing::debug!(target: "fuse", "TreeCache MISS: {}", id.to_short_hex(8));
+        tracing::debug!(target: "mount", "TreeCache MISS: {}", id.to_short_hex(8));
         let tree_blob = self.loader.load_blob(id).await?;
         let tree: Tree = serde_json::from_slice(&tree_blob)
             .map_err(|e| MapacheError::Format(format!("failed to deserialize tree: {e}")))?;
@@ -46,14 +46,14 @@ impl<L: BlobLoader + ?Sized> TreeCache<L> {
         {
             let mut inner = self.inner.lock();
             if let Some(value) = inner.record_hit(id) {
-                tracing::trace!(target: "fuse", "TreeCache HIT (race): {}", id.to_short_hex(8));
+                tracing::trace!(target: "mount", "TreeCache HIT (race): {}", id.to_short_hex(8));
                 return Ok(value);
             }
 
             if inner.len() >= self.capacity
                 && let Some((lru_id, _, _)) = inner.evict_one()
             {
-                tracing::debug!(target: "fuse", "TreeCache EVICT: {}", lru_id.to_short_hex(8));
+                tracing::debug!(target: "mount", "TreeCache EVICT: {}", lru_id.to_short_hex(8));
             }
 
             inner.insert(*id, Arc::clone(&tree), 1);
@@ -64,14 +64,14 @@ impl<L: BlobLoader + ?Sized> TreeCache<L> {
 }
 
 /// A cache for blobs that uses a Least Recently Used (LRU) eviction policy.
-pub(super) struct BlobCache<L: BlobLoader + ?Sized> {
+pub(crate) struct BlobCache<L: BlobLoader + ?Sized> {
     loader: Arc<L>,
     capacity: u64,
     inner: Mutex<Lru<ID, Vec<u8>>>,
 }
 
 impl<L: BlobLoader + ?Sized> BlobCache<L> {
-    pub(super) fn new(loader: Arc<L>, capacity: u64) -> Self {
+    pub(crate) fn new(loader: Arc<L>, capacity: u64) -> Self {
         Self {
             loader,
             capacity,
@@ -79,30 +79,30 @@ impl<L: BlobLoader + ?Sized> BlobCache<L> {
         }
     }
 
-    pub(super) async fn load(&self, id: &ID) -> Result<Arc<Vec<u8>>> {
+    pub(crate) async fn load(&self, id: &ID) -> Result<Arc<Vec<u8>>> {
         {
             let mut inner = self.inner.lock();
             if let Some(value) = inner.record_hit(id) {
-                tracing::trace!(target: "fuse", "BlobCache HIT: {}", id.to_short_hex(8));
+                tracing::trace!(target: "mount", "BlobCache HIT: {}", id.to_short_hex(8));
                 return Ok(value);
             }
         }
 
-        tracing::debug!(target: "fuse", "BlobCache MISS: {}", id.to_short_hex(8));
+        tracing::debug!(target: "mount", "BlobCache MISS: {}", id.to_short_hex(8));
         let blob = Arc::new(self.loader.load_blob(id).await?);
         let blob_len = blob.len() as u64;
 
         {
             let mut inner = self.inner.lock();
             if let Some(value) = inner.record_hit(id) {
-                tracing::trace!(target: "fuse", "BlobCache HIT (race): {}", id.to_short_hex(8));
+                tracing::trace!(target: "mount", "BlobCache HIT (race): {}", id.to_short_hex(8));
                 return Ok(value);
             }
 
             if blob_len <= self.capacity {
                 while inner.total_weight() + blob_len > self.capacity {
                     if let Some((lru_id, _, _)) = inner.evict_one() {
-                        tracing::debug!(target: "fuse", "BlobCache EVICT: {}", lru_id.to_short_hex(8));
+                        tracing::debug!(target: "mount", "BlobCache EVICT: {}", lru_id.to_short_hex(8));
                     } else {
                         break;
                     }
@@ -117,7 +117,7 @@ impl<L: BlobLoader + ?Sized> BlobCache<L> {
 
     /// Resolves the decompressed length of a blob from the loader's index
     /// without loading the data (used to skip blobs outside a read range).
-    pub(super) async fn blob_len(&self, id: &ID) -> Result<Option<u64>> {
+    pub(crate) async fn blob_len(&self, id: &ID) -> Result<Option<u64>> {
         self.loader.blob_len(id).await
     }
 }

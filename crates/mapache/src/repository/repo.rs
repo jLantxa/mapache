@@ -213,6 +213,7 @@ pub struct Repository {
     locks_path: PathBuf,
 
     master_index: Arc<MasterIndex>,
+    index_reload_lock: Arc<tokio::sync::Mutex<()>>,
 
     // Packing
     max_packer_size: u64,
@@ -495,6 +496,7 @@ impl Repository {
             compression: config.compression,
             compress_policy: config.compress_policy,
             master_index,
+            index_reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             pack_saver_tx: parking_lot::RwLock::new(None),
             pack_saver_handle: parking_lot::RwLock::new(None),
             stats: RepoStats::default(),
@@ -582,6 +584,7 @@ impl Repository {
             index_path: self.index_path.clone(),
             keys_path: self.keys_path.clone(),
             master_index: self.master_index.clone(),
+            index_reload_lock: self.index_reload_lock.clone(),
             locks_path: self.locks_path.clone(),
             max_packer_size: self.max_packer_size,
             pack_saver_tx: parking_lot::RwLock::new(None),
@@ -1663,13 +1666,86 @@ impl Repository {
         self.reload_master_index_with_mode(mode).await
     }
 
+    async fn read_index_file(&self, path: &Path, file_id: ID) -> Result<IndexFile> {
+        let index_data = self
+            .backend
+            .read(
+                &Handle::new_with_hint(path, ContentIdType::Index, true),
+                0,
+                0,
+            )
+            .await?;
+        let secure_storage = self.secure_storage.clone();
+        tokio::task::spawn_blocking(move || {
+            file_id.verify_content(&index_data)?;
+            let decoded = secure_storage.decode_owned(index_data)?;
+            index::IndexFile::deserialize(&decoded).map_err(|e| {
+                MapacheError::Format(format!(
+                    "failed to load index file {}: {e}",
+                    file_id.to_short_hex(4)
+                ))
+            })
+        })
+        .await
+        .map_err(|e| MapacheError::task_panicked("index loading", e))?
+    }
+
     /// Load the master index from file with the specified mode.
     /// - Eager: loads all indices into RAM (~50 bytes/blob, fastest lookups)
     /// - Lazy: loads only N most recent indices (hot), rest use cold metadata (~2 bytes/blob)
     pub async fn reload_master_index_with_mode(&self, index_mode: IndexMode) -> Result<()> {
+        let _reload_guard = self.index_reload_lock.lock().await;
         tracing::info!(target: "repo", "Reloading master index (mode: {:?})", index_mode);
         let mut files = self.list_files(ContentIdType::Index).await?;
         files.sort_unstable(); // Ensure deterministic order
+        let files: Vec<_> = files
+            .into_iter()
+            .filter_map(|path| {
+                let file_name = path.file_name()?.to_string_lossy();
+                ID::from_hex(&file_name).ok().map(|file_id| (path, file_id))
+            })
+            .collect();
+
+        let on_disk_ids: IdSet<ID> = files.iter().map(|(_, file_id)| *file_id).collect();
+        let existing_ids = self.master_index.ids();
+
+        // Index files are append-only in normal operation. When the current
+        // pool is intact and the loading mode is unchanged, only load files
+        // that appeared since the previous reload. A missing file or mode
+        // change requires a full rebuild to discard stale entries correctly.
+        if self.master_index.index_mode() == index_mode
+            && !existing_ids.is_empty()
+            && existing_ids
+                .iter()
+                .all(|file_id| on_disk_ids.contains(file_id))
+        {
+            let new_files: Vec<_> = files
+                .iter()
+                .filter(|(_, file_id)| !existing_ids.contains(file_id))
+                .cloned()
+                .collect();
+            if new_files.is_empty() {
+                return Ok(());
+            }
+
+            let mut new_indices = Vec::with_capacity(new_files.len());
+            for (file_path, file_id) in new_files {
+                let index_file = self.read_index_file(&file_path, file_id).await?;
+                new_indices.push(Index::from_index_file(index_file, file_id));
+            }
+
+            // `files` is sorted oldest first, so newer additions become more
+            // recent in lazy mode and the existing LRU budget evicts correctly.
+            for index in new_indices {
+                self.master_index.add_index(index);
+            }
+
+            let resident_blobs = self.master_index.num_resident_blobs();
+            if resident_blobs > 0 {
+                self.master_index.initialize_bloom_filter(resident_blobs);
+            }
+            return Ok(());
+        }
 
         // The requested mode has to govern the pool itself, otherwise it is only
         // an initial budget hint: `add_index` enforces `MasterIndex`'s own mode
@@ -1685,7 +1761,6 @@ impl Repository {
         let mut num_hot = 0;
         let mut num_cold = 0;
         let mut resident_blobs: u64 = 0;
-        let mut loaded_indices = 0usize;
 
         // Process newest index files first and release each decoded file before
         // reading the next. Lazy mode therefore keeps only the hot pool plus one
@@ -1693,37 +1768,8 @@ impl Repository {
         // At least one index is always loaded hot (its own per-index blob limit
         // may exceed a small budget; `enforce_blob_budget` accepts that single
         // oversized index resident).
-        for file_path in files.into_iter().rev() {
-            let Some(file_name) = file_path.file_name() else {
-                continue;
-            };
-            let file_name = file_name.to_string_lossy().to_string();
-            let Ok(file_id) = ID::from_hex(&file_name) else {
-                continue;
-            };
-
-            let index_data = self
-                .backend
-                .read(
-                    &Handle::new_with_hint(&file_path, ContentIdType::Index, true),
-                    0,
-                    0,
-                )
-                .await?;
-            let secure_storage = self.secure_storage.clone();
-            let index_file = tokio::task::spawn_blocking(move || {
-                file_id.verify_content(&index_data)?;
-                let decoded = secure_storage.decode_owned(index_data)?;
-                index::IndexFile::deserialize(&decoded).map_err(|e| {
-                    MapacheError::Format(format!(
-                        "failed to load index file {}: {e}",
-                        file_id.to_short_hex(4)
-                    ))
-                })
-            })
-            .await
-            .map_err(|e| MapacheError::task_panicked("index loading", e))??;
-
+        for (loaded_indices, (file_path, file_id)) in files.into_iter().rev().enumerate() {
+            let index_file = self.read_index_file(&file_path, file_id).await?;
             let index_blobs = index_file
                 .packs
                 .iter()
@@ -1732,7 +1778,6 @@ impl Repository {
                 .count();
             let is_newest = loaded_indices == 0;
             let fits = resident_blobs.saturating_add(index_blobs as u64) <= budget;
-            loaded_indices += 1;
 
             if is_newest || fits {
                 let index = Index::from_index_file(index_file, file_id);
@@ -1838,7 +1883,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::mock::MockBackend,
+        backend::mock::{BackendOp, MockBackend},
         commands::{
             Compression,
             cmd_snapshot::{self, CmdArgs, SnapshotOutcome, SnapshotRunOptions},
@@ -2828,6 +2873,95 @@ mod tests {
         repo.reload_master_index_with_mode(IndexMode::Eager).await?;
 
         assert_eq!(repo.master_index.index_mode(), IndexMode::Eager);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reload_master_index_loads_only_new_files_and_rebuilds_after_removal() -> Result<()>
+    {
+        let auth = make_auth();
+        let mock_backend = Arc::new(MockBackend::new());
+        let backend: Arc<dyn StorageBackend> = mock_backend.clone();
+        Repository::init(
+            THIS_REPOSITORY_VERSION,
+            &auth,
+            None,
+            backend.clone(),
+            None,
+            false,
+        )
+        .await?;
+        let (repo, _ss) =
+            Repository::try_open_unlocked(&auth, None, backend, TEST_REPO_CONFIG).await?;
+
+        repo.reload_master_index().await?;
+
+        let blob_a = ID::from_content(b"index-reload-a");
+        let mut index_a = Index::new();
+        index_a.add_pack(
+            &ID::from_content(b"pack-a"),
+            vec![PackedBlobDescriptor {
+                id: blob_a,
+                blob_type: BlobType::Data,
+                offset: 0,
+                length: 1,
+                raw_length: 1,
+                compressed: false,
+            }],
+        );
+        index_a.persist(&repo).await?;
+        let file_a = index_a.id().expect("persisted index has an ID");
+
+        mock_backend.clear_history();
+        repo.reload_master_index().await?;
+        assert_eq!(
+            mock_backend
+                .history()
+                .iter()
+                .filter(|entry| matches!(&entry.op, BackendOp::Read { .. }))
+                .count(),
+            1
+        );
+        assert!(repo.index().contains_exact(&blob_a).await?);
+
+        let blob_b = ID::from_content(b"index-reload-b");
+        let mut index_b = Index::new();
+        index_b.add_pack(
+            &ID::from_content(b"pack-b"),
+            vec![PackedBlobDescriptor {
+                id: blob_b,
+                blob_type: BlobType::Data,
+                offset: 0,
+                length: 1,
+                raw_length: 1,
+                compressed: false,
+            }],
+        );
+        index_b.persist(&repo).await?;
+        let file_b = index_b.id().expect("persisted index has an ID");
+
+        mock_backend.clear_history();
+        repo.reload_master_index().await?;
+        let reads: Vec<_> = mock_backend
+            .history()
+            .into_iter()
+            .filter_map(|entry| match entry.op {
+                BackendOp::Read { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, [repo.index_path().join(file_b.to_hex())]);
+        assert!(repo.index().contains_exact(&blob_a).await?);
+        assert!(repo.index().contains_exact(&blob_b).await?);
+
+        mock_backend
+            .remove(&repo.index_path().join(file_a.to_hex()))
+            .await?;
+        mock_backend.clear_history();
+        repo.reload_master_index().await?;
+        assert!(!repo.index().contains_exact(&blob_a).await?);
+        assert!(repo.index().contains_exact(&blob_b).await?);
 
         Ok(())
     }

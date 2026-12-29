@@ -260,8 +260,10 @@ async fn mount_bundle(
 mod tests {
     use clap::Parser;
 
-    use super::*;
+    #[cfg(windows)]
     use crate::{commands::CliGlobalArgs, common::config::MapacheConfig};
+
+    use super::*;
 
     #[derive(Parser, Debug)]
     #[command(no_binary_name = true)]

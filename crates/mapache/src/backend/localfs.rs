@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io::{self, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -21,6 +22,7 @@ use crate::{
 #[derive(Default)]
 pub struct LocalFS {
     base_path: PathBuf,
+    validated_dirs: parking_lot::Mutex<HashSet<PathBuf>>,
     /// Canonical base path, resolved once the repository directory exists.
     /// `None` also covers a missing base, so `init` can retry after creating it.
     resolved_base: Mutex<Option<PathBuf>>,
@@ -31,8 +33,16 @@ impl LocalFS {
     pub fn new(base_path: PathBuf) -> Self {
         Self {
             base_path,
+            validated_dirs: parking_lot::Mutex::new(HashSet::new()),
             resolved_base: Mutex::new(None),
         }
+    }
+
+    fn invalidate_validated_prefixes(&self, path: &Path) {
+        let target = self.base_path().join(path);
+        self.validated_dirs
+            .lock()
+            .retain(|cached| !cached.starts_with(&target));
     }
 
     fn base_path(&self) -> PathBuf {
@@ -64,8 +74,13 @@ impl LocalFS {
         if let Some(parent) = path.parent() {
             for component in parent.components() {
                 current.push(component);
+                if self.validated_dirs.lock().contains(&current) {
+                    continue;
+                }
                 match tokio::fs::symlink_metadata(&current).await {
-                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                        self.validated_dirs.lock().insert(current.clone());
+                    }
                     Ok(_) => {
                         return Err(MapacheError::Backend(format!(
                             "repository path '{}' traverses a symlink or a non-directory",
@@ -368,14 +383,17 @@ impl StorageBackend for LocalFS {
 
     async fn write(&self, handle: &Handle, contents: WriteContents<'_>) -> Result<()> {
         let path = handle.path.to_path_buf();
+        let path_for_write = path.clone();
         let full_base_path = self.base_path.clone();
         let data = contents.into_owned();
         tracing::trace!(target: "backend", "LocalFS: write {:?} ({} bytes)", path, data.len());
 
-        tokio::task::spawn_blocking(move || {
+        self.invalidate_validated_prefixes(&path);
+        let task_result = tokio::task::spawn_blocking(move || {
             let write_result = (|| -> io::Result<()> {
                 use std::io::Write;
-                let (parent, file_name) = Self::safe_parent_and_name(&full_base_path, &path)?;
+                let (parent, file_name) =
+                    Self::safe_parent_and_name(&full_base_path, &path_for_write)?;
                 let full_path = parent.join(file_name);
                 let full_tmp_path = Self::tmp_path(&full_path);
                 let mut file = std::fs::OpenOptions::new()
@@ -400,14 +418,17 @@ impl StorageBackend for LocalFS {
 
             write_result.map_err(MapacheError::Io)
         })
-        .await
-        .map_err(|e| MapacheError::Backend(format!("blocking task failed: {}", e)))?
+        .await;
+        self.invalidate_validated_prefixes(&path);
+        task_result.map_err(|e| MapacheError::Backend(format!("blocking task failed: {}", e)))?
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         let fullpath_from = self.full_path(from).await?;
         let fullpath_to = self.full_path(to).await?;
         tracing::debug!(target: "backend", "LocalFS: rename {:?} -> {:?}", from, to);
+        self.invalidate_validated_prefixes(from);
+        self.invalidate_validated_prefixes(to);
 
         // On Windows, the source must be writable to be renamed/moved
         if let Err(e) = self.set_readonly_status(from, false).await {
@@ -418,48 +439,62 @@ impl StorageBackend for LocalFS {
             tracing::warn!(target: "backend", "LocalFS: failed to unlock destination {:?} before rename: {e}", to);
         }
 
-        tokio::fs::rename(&fullpath_from, &fullpath_to)
-            .await
-            .map_err(|e| {
+        let result = async {
+            tokio::fs::rename(&fullpath_from, &fullpath_to)
+                .await
+                .map_err(|e| {
                 MapacheError::Backend(format!(
                     "could not rename '{}' to '{}' in local backend: {}",
                     from.display(),
                     to.display(),
                     e
                 ))
-            })?;
+                })?;
 
-        // Persist the rename so it survives a crash before the content write.
-        if let Err(e) = Self::sync_parent_dir(&fullpath_to) {
-            return Err(MapacheError::Io(e));
+            // Persist the rename so it survives a crash before the content write.
+            if let Err(e) = Self::sync_parent_dir(&fullpath_to) {
+                return Err(MapacheError::Io(e));
+            }
+
+            // Repository files are generally treated as immutable once written
+            if let Err(e) = self.set_readonly_status(to, true).await {
+                tracing::warn!(target: "backend", "LocalFS: failed to lock destination {:?} after rename: {e}", to);
+            }
+
+            Ok(())
         }
-
-        // Repository files are generally treated as immutable once written
-        if let Err(e) = self.set_readonly_status(to, true).await {
-            tracing::warn!(target: "backend", "LocalFS: failed to lock destination {:?} after rename: {e}", to);
-        }
-
-        Ok(())
+        .await;
+        self.invalidate_validated_prefixes(from);
+        self.invalidate_validated_prefixes(to);
+        result
     }
 
     async fn create_dir(&self, path: &Path) -> Result<()> {
         let full_path = self.full_path(path).await?;
         tracing::debug!(target: "backend", "LocalFS: create_dir {:?}", path);
-        tokio::fs::create_dir_all(&full_path).await?;
+        self.invalidate_validated_prefixes(path);
+        let result = async {
+            tokio::fs::create_dir_all(&full_path).await?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&full_path, std::fs::Permissions::from_mode(0o700)).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&full_path, std::fs::Permissions::from_mode(0o700))
+                    .await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        self.invalidate_validated_prefixes(path);
+        result
     }
 
     async fn remove(&self, path: &Path) -> Result<()> {
         let full_path = self.full_path(path).await?;
         tracing::debug!(target: "backend", "LocalFS: remove {:?}", path);
+        self.invalidate_validated_prefixes(path);
 
-        match tokio::fs::symlink_metadata(&full_path).await {
+        let result = match tokio::fs::symlink_metadata(&full_path).await {
             Ok(metadata) => {
                 // Unlock file so it can actually be deleted
                 if let Err(e) = self.set_readonly_status(path, false).await {
@@ -490,7 +525,9 @@ impl StorageBackend for LocalFS {
                 path.display(),
                 e
             ))),
-        }
+        };
+        self.invalidate_validated_prefixes(path);
+        result
     }
 
     async fn path_exists(&self, path: &Path) -> bool {
@@ -881,6 +918,59 @@ mod tests {
                 .is_err()
         );
         assert!(!outside_dir.path().join("backup.pack").exists());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_fs_remove_invalidates_cached_prefixes() -> Result<()> {
+        let repo_dir = tempdir()?;
+        std::fs::create_dir_all(repo_dir.path().join("objects/sub"))?;
+        std::fs::write(repo_dir.path().join("objects/sub/file"), b"inside")?;
+
+        let objects_dir = std::fs::canonicalize(repo_dir.path())?.join("objects");
+        let local_fs = LocalFS::new(repo_dir.path().to_path_buf());
+        let path = Path::new("objects/sub/file");
+        local_fs.read(&Handle::new(path), 0, 0).await?;
+        assert!(local_fs.validated_dirs.lock().contains(&objects_dir));
+
+        local_fs.remove(Path::new("objects")).await?;
+        assert!(
+            local_fs
+                .validated_dirs
+                .lock()
+                .iter()
+                .all(|cached| !cached.starts_with(&objects_dir))
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_local_fs_remove_invalidates_cached_parent_validation() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let repo_dir = tempdir()?;
+        let outside_dir = tempdir()?;
+        std::fs::create_dir_all(repo_dir.path().join("objects/sub"))?;
+        std::fs::write(repo_dir.path().join("objects/sub/file"), b"inside")?;
+        std::fs::create_dir_all(outside_dir.path().join("sub"))?;
+        std::fs::write(outside_dir.path().join("sub/file"), b"outside")?;
+
+        let local_fs = LocalFS::new(repo_dir.path().to_path_buf());
+        let path = Path::new("objects/sub/file");
+        assert_eq!(local_fs.read(&Handle::new(path), 0, 0).await?, b"inside");
+        assert!(
+            local_fs
+                .validated_dirs
+                .lock()
+                .contains(&repo_dir.path().join("objects"))
+        );
+
+        local_fs.remove(Path::new("objects")).await?;
+        symlink(outside_dir.path(), repo_dir.path().join("objects"))?;
+        assert!(local_fs.read(&Handle::new(path), 0, 0).await.is_err());
 
         Ok(())
     }

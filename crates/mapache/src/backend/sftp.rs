@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -579,6 +580,7 @@ impl SftpConnectionManager {
 /// Storage backend implementation for SFTP using russh-sftp.
 pub struct SftpBackend {
     base_path: PathBuf,
+    validated_dirs: parking_lot::Mutex<HashSet<PathBuf>>,
     manager: Arc<SftpConnectionManager>,
     retry_opts: RetryOptions,
     upload_limiter: Option<Arc<RateLimiter>>,
@@ -614,6 +616,7 @@ impl SftpBackend {
 
         Ok(Self {
             base_path,
+            validated_dirs: parking_lot::Mutex::new(HashSet::new()),
             manager,
             retry_opts,
             upload_limiter: opts.limit_upload.map(|l| Arc::new(RateLimiter::new(l))),
@@ -640,8 +643,20 @@ impl SftpBackend {
         super::join_base_path(&self.base_path, path)
     }
 
+    fn invalidate_validated_prefixes(&self, path: &Path) {
+        let target = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.base_path.join(path)
+        };
+        self.validated_dirs
+            .lock()
+            .retain(|cached| !cached.starts_with(&target));
+    }
+
     /// Rejects symlinks below the trusted configured base.
-    async fn check_no_symlinks(sftp: &SftpSession, base: &Path, full: &Path) -> Result<()> {
+    async fn check_no_symlinks(&self, sftp: &SftpSession, full: &Path) -> Result<()> {
+        let base = &self.base_path;
         let relative = full.strip_prefix(base).map_err(|_| {
             MapacheError::Backend(format!(
                 "path {:?} is outside the repository base {:?}",
@@ -652,6 +667,10 @@ impl SftpBackend {
         let mut current = base.to_path_buf();
         for (index, component) in components.iter().enumerate() {
             current.push(component);
+            let is_final = index + 1 == components.len();
+            if !is_final && self.validated_dirs.lock().contains(&current) {
+                continue;
+            }
             let metadata = match sftp.symlink_metadata(current.to_string_lossy()).await {
                 Ok(metadata) => metadata,
                 Err(SftpClientError::Status(status))
@@ -678,6 +697,9 @@ impl SftpBackend {
                     "repository path {:?} traverses a non-directory",
                     full
                 )));
+            }
+            if !is_final {
+                self.validated_dirs.lock().insert(current.clone());
             }
         }
         Ok(())
@@ -1031,7 +1053,7 @@ impl StorageBackend for SftpBackend {
 
         self.retry(|| async {
             let conn = self.manager.get_connection().await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full).await?;
+            self.check_no_symlinks(&conn.sftp, &full).await?;
             let mut file = conn
                 .sftp
                 .open(full.to_string_lossy().to_string())
@@ -1095,49 +1117,55 @@ impl StorageBackend for SftpBackend {
         let limiter = self.upload_limiter.clone();
         tracing::trace!(target: "backend", "SFTP: write {:?} ({} bytes)", handle.path, contents.len());
 
-        self.retry(|| async {
-            let conn = self.manager.get_connection().await?;
+        self.invalidate_validated_prefixes(&full_tmp);
+        self.invalidate_validated_prefixes(&full_dst);
+        let result = self
+            .retry(|| async {
+                let conn = self.manager.get_connection().await?;
 
-            if let Some(parent) = full_tmp.parent() {
-                Self::create_dir_all_checked(&conn.sftp, &self.base_path, parent).await?;
-            }
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full_tmp).await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full_dst).await?;
+                if let Some(parent) = full_tmp.parent() {
+                    Self::create_dir_all_checked(&conn.sftp, &self.base_path, parent).await?;
+                }
+                self.check_no_symlinks(&conn.sftp, &full_tmp).await?;
+                self.check_no_symlinks(&conn.sftp, &full_dst).await?;
 
-            let file = conn
-                .sftp
-                .open_with_flags(
-                    full_tmp.to_string_lossy(),
-                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-                )
-                .await
-                .map_err(|e| {
-                    MapacheError::Backend(format!(
-                        "failed to create tmp file {:?}: {}",
-                        tmp_path, e
-                    ))
-                })?;
+                let file = conn
+                    .sftp
+                    .open_with_flags(
+                        full_tmp.to_string_lossy(),
+                        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                    )
+                    .await
+                    .map_err(|e| {
+                        MapacheError::Backend(format!(
+                            "failed to create tmp file {:?}: {}",
+                            tmp_path, e
+                        ))
+                    })?;
 
-            if let Some(l) = &limiter {
-                // Stack: BufWriter -> ThrottledWriter -> SftpFile
-                // This ensures that we buffer large amounts of data (e.g. 1 MiB)
-                // but shape the traffic as it is sent to the underlying network
-                // in smaller SFTP chunks.
-                let throttled = ThrottledWriter::new(file, l.clone());
-                let mut writer = BufWriter::with_capacity(size::MiB as usize, throttled);
-                writer.write_all(&contents).await?;
-                writer.flush().await?;
-                writer.shutdown().await?;
-            } else {
-                let mut writer = BufWriter::with_capacity(size::MiB as usize, file);
-                writer.write_all(&contents).await?;
-                writer.flush().await?;
-                writer.shutdown().await?;
-            }
+                if let Some(l) = &limiter {
+                    // Stack: BufWriter -> ThrottledWriter -> SftpFile
+                    // This ensures that we buffer large amounts of data (e.g. 1 MiB)
+                    // but shape the traffic as it is sent to the underlying network
+                    // in smaller SFTP chunks.
+                    let throttled = ThrottledWriter::new(file, l.clone());
+                    let mut writer = BufWriter::with_capacity(size::MiB as usize, throttled);
+                    writer.write_all(&contents).await?;
+                    writer.flush().await?;
+                    writer.shutdown().await?;
+                } else {
+                    let mut writer = BufWriter::with_capacity(size::MiB as usize, file);
+                    writer.write_all(&contents).await?;
+                    writer.flush().await?;
+                    writer.shutdown().await?;
+                }
 
-            Self::rename_full(&conn.sftp, &full_tmp, &full_dst).await
-        })
-        .await
+                Self::rename_full(&conn.sftp, &full_tmp, &full_dst).await
+            })
+            .await;
+        self.invalidate_validated_prefixes(&full_tmp);
+        self.invalidate_validated_prefixes(&full_dst);
+        result
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<()> {
@@ -1145,13 +1173,19 @@ impl StorageBackend for SftpBackend {
         let full_to = self.full_path(to)?;
         tracing::debug!(target: "backend", "SFTP: rename {:?} -> {:?}", from, to);
 
-        self.retry(|| async {
-            let conn = self.manager.get_connection().await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full_from).await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full_to).await?;
-            Self::rename_full(&conn.sftp, &full_from, &full_to).await
-        })
-        .await
+        self.invalidate_validated_prefixes(&full_from);
+        self.invalidate_validated_prefixes(&full_to);
+        let result = self
+            .retry(|| async {
+                let conn = self.manager.get_connection().await?;
+                self.check_no_symlinks(&conn.sftp, &full_from).await?;
+                self.check_no_symlinks(&conn.sftp, &full_to).await?;
+                Self::rename_full(&conn.sftp, &full_from, &full_to).await
+            })
+            .await;
+        self.invalidate_validated_prefixes(&full_from);
+        self.invalidate_validated_prefixes(&full_to);
+        result
     }
 
     async fn list_dir(&self, path: &Path) -> Result<Vec<BackendNode>> {
@@ -1160,7 +1194,7 @@ impl StorageBackend for SftpBackend {
 
         self.retry(|| async {
             let conn = self.manager.get_connection().await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full).await?;
+            self.check_no_symlinks(&conn.sftp, &full).await?;
 
             let entries = conn
                 .sftp
@@ -1202,23 +1236,31 @@ impl StorageBackend for SftpBackend {
         let full = self.full_path(path)?;
         tracing::debug!(target: "backend", "SFTP: create_dir {:?}", path);
 
-        self.retry(|| async {
-            let conn = self.manager.get_connection().await?;
-            Self::create_dir_all_checked(&conn.sftp, &self.base_path, &full).await
-        })
-        .await
+        self.invalidate_validated_prefixes(&full);
+        let result = self
+            .retry(|| async {
+                let conn = self.manager.get_connection().await?;
+                Self::create_dir_all_checked(&conn.sftp, &self.base_path, &full).await
+            })
+            .await;
+        self.invalidate_validated_prefixes(&full);
+        result
     }
 
     async fn remove(&self, file_path: &Path) -> Result<()> {
         let full = self.full_path(file_path)?;
         tracing::debug!(target: "backend", "SFTP: remove {:?}", file_path);
 
-        self.retry(|| async {
-            let conn = self.manager.get_connection().await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full).await?;
-            Self::remove_recursively_full(&conn.sftp, &full).await
-        })
-        .await
+        self.invalidate_validated_prefixes(&full);
+        let result = self
+            .retry(|| async {
+                let conn = self.manager.get_connection().await?;
+                self.check_no_symlinks(&conn.sftp, &full).await?;
+                Self::remove_recursively_full(&conn.sftp, &full).await
+            })
+            .await;
+        self.invalidate_validated_prefixes(&full);
+        result
     }
 
     async fn is_file(&self, path: &Path) -> bool {
@@ -1228,7 +1270,7 @@ impl StorageBackend for SftpBackend {
         let res = self
             .retry(|| async {
                 let conn = self.manager.get_connection().await?;
-                Self::check_no_symlinks(&conn.sftp, &self.base_path, &full).await?;
+                self.check_no_symlinks(&conn.sftp, &full).await?;
                 let meta = conn.sftp.symlink_metadata(full.to_string_lossy()).await;
                 Ok(meta.map(|s| s.is_file()).unwrap_or(false))
             })
@@ -1244,7 +1286,7 @@ impl StorageBackend for SftpBackend {
         let res = self
             .retry(|| async {
                 let conn = self.manager.get_connection().await?;
-                Self::check_no_symlinks(&conn.sftp, &self.base_path, &full).await?;
+                self.check_no_symlinks(&conn.sftp, &full).await?;
                 let meta = conn.sftp.symlink_metadata(full.to_string_lossy()).await;
                 Ok(meta.map(|s| s.is_dir()).unwrap_or(false))
             })
@@ -1258,7 +1300,7 @@ impl StorageBackend for SftpBackend {
 
         self.retry(|| async {
             let conn = self.manager.get_connection().await?;
-            Self::check_no_symlinks(&conn.sftp, &self.base_path, &full).await?;
+            self.check_no_symlinks(&conn.sftp, &full).await?;
             let meta = conn
                 .sftp
                 .symlink_metadata(full.to_string_lossy())

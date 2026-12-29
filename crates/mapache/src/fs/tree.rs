@@ -10,9 +10,8 @@ use std::{
     task::{Context as TaskContext, Poll},
 };
 
-use async_stream::try_stream;
 use futures::future::BoxFuture;
-use futures::{StreamExt, stream::Stream};
+use futures::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -373,14 +372,21 @@ impl FSNodeStream {
     }
 
     fn make_inner_stream(
-        mut state: FSNodeState,
+        state: FSNodeState,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamNodeInfo>> + Send>> {
-        try_stream! {
+        stream::try_unfold(state, |mut state| async move {
             while state.intermediate_paths.last().is_some() || state.stack.last().is_some() {
                 let take_intermediate = match (state.intermediate_paths.last(), state.stack.last()) {
                     (None, None) => {
-                        yield (PathBuf::new(), Err(MapacheError::Internal("both intermediate_paths and stack are empty".to_string())));
-                        continue;
+                        return Ok(Some((
+                            (
+                                PathBuf::new(),
+                                Err(MapacheError::Internal(
+                                    "both intermediate_paths and stack are empty".to_string(),
+                                )),
+                            ),
+                            state,
+                        )));
                     }
                     (Some(_), None) => true,
                     (None, Some(_)) => false,
@@ -405,15 +411,15 @@ impl FSNodeStream {
                             .map_err(|e| MapacheError::Internal(format!("node creation panicked: {e}")))?
                         };
 
-                        match node_res {
+                        return Ok(Some((match node_res {
                             Ok(mut node) => {
                                 if state.one_file_system {
                                     fill_device_id(&mut node.metadata.dev, &path);
                                 }
-                                yield (path, Ok(StreamNode { node, num_children }))
+                                (path, Ok(StreamNode { node, num_children }))
                             }
-                            Err(e) => yield (path, Err(e)),
-                        }
+                            Err(e) => (path, Err(e)),
+                        }, state)));
                     }
                     continue;
                 }
@@ -433,23 +439,20 @@ impl FSNodeStream {
                         // The entry failed to stat during the scan. Yield it as a
                         // per-path error instead of silently dropping it, so the
                         // consumer surfaces a visible warning for the omission.
-                        yield (path, Err(e));
-                        continue;
+                        return Ok(Some(((path, Err(e)), state)));
                     }
-                    None => match {
+                    None => {
                         let node_path = path.clone();
-                        tokio::task::spawn_blocking(move || {
+                        let node_res = tokio::task::spawn_blocking(move || {
                             Node::from_path_sync(&node_path, with_atime)
                         })
                         .await
-                        .map_err(|e| MapacheError::Internal(format!("node creation panicked: {e}")))?
-                    } {
-                        Ok(n) => n,
-                        Err(e) => {
-                            yield (path, Err(e));
-                            continue;
+                        .map_err(|e| MapacheError::Internal(format!("node creation panicked: {e}")))?;
+                        match node_res {
+                            Ok(n) => n,
+                            Err(e) => return Ok(Some(((path, Err(e)), state))),
                         }
-                    },
+                    }
                 };
 
                 if let Some(scan_progress) = &mut state.scan_progress {
@@ -540,8 +543,6 @@ impl FSNodeStream {
                                 .count();
                             tracing::trace!(target: "fs", "Directory {:?} scanned: {} children ({} failed to stat)", path, num_children, children.len() - num_children);
                             // Yield the directory node NOW.
-                            yield (path.clone(), Ok(StreamNode { node: node.clone(), num_children }));
-
                             if !children.is_empty() {
                                 let shared_parent = Arc::new(path.clone());
                                 // Push children to the stack in reverse order (stack
@@ -553,6 +554,11 @@ impl FSNodeStream {
                                         .push((shared_parent.clone(), child_name, Some(child_res)));
                                 }
                             }
+
+                            return Ok(Some((
+                                (path, Ok(StreamNode { node, num_children })),
+                                state,
+                            )));
                         }
                         Err(e) => {
                             // The whole directory could not be read. Record it as
@@ -563,15 +569,19 @@ impl FSNodeStream {
                             if let Some(skipped_items) = &state.skipped_items {
                                 skipped_items.fetch_add(1, AtomicOrdering::Relaxed);
                             }
-                            yield (path, Ok(StreamNode { node, num_children: 0 }));
+                            return Ok(Some((
+                                (path, Ok(StreamNode { node, num_children: 0 })),
+                                state,
+                            )));
                         }
                     }
-                    continue;
                 }
 
-                yield (path, Ok(StreamNode { node, num_children }));
+                return Ok(Some(((path, Ok(StreamNode { node, num_children })), state)));
             }
-        }.boxed()
+            Ok(None)
+        })
+        .boxed()
     }
 }
 
@@ -700,9 +710,9 @@ impl SerializedNodeStream {
     }
 
     fn make_inner_stream(
-        mut state: SerializedNodeState,
+        state: SerializedNodeState,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamNodeInfo>> + Send>> {
-        try_stream! {
+        stream::try_unfold(state, |mut state| async move {
             while let Some((parent, node)) = state.stack.pop() {
                 let path = join_serialized_path(&parent, &node.name, state.path_mode);
                 if !state.filter.allow(&path) {
@@ -727,9 +737,10 @@ impl SerializedNodeStream {
                     }
                 }
 
-                yield (path, Ok(StreamNode { node, num_children }));
+                return Ok(Some(((path, Ok(StreamNode { node, num_children })), state)));
             }
-        }
+            Ok(None)
+        })
         .boxed()
     }
 }
@@ -978,8 +989,8 @@ impl SerializedTreeStream {
         })
     }
 
-    fn make_inner_stream(mut state: SerializedTreeState) -> SerializedTreeStreamInner {
-        try_stream! {
+    fn make_inner_stream(state: SerializedTreeState) -> SerializedTreeStreamInner {
+        stream::try_unfold(state, |mut state| async move {
             while let Some((current_path, tree_id)) = state.stack.pop() {
                 // Skip if filter doesn't allow this branch
                 if !state.filter.allow(&current_path) {
@@ -1004,9 +1015,10 @@ impl SerializedTreeStream {
                     }
                 }
 
-                yield ((*current_path).clone(), tree);
+                return Ok(Some((((*current_path).clone(), tree), state)));
             }
-        }
+            Ok(None)
+        })
         .boxed()
     }
 }

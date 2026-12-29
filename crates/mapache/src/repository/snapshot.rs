@@ -12,8 +12,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use async_stream::stream;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -275,26 +274,24 @@ impl SnapshotStream {
         ))
     }
 
-    fn make_stream(repo: Arc<Repository>, mut ids: Vec<ID>, ext: Option<String>) -> Self {
+    fn make_stream(repo: Arc<Repository>, ids: Vec<ID>, ext: Option<String>) -> Self {
         let num_snapshots = ids.len();
         let remaining_count = Arc::new(AtomicU64::new(num_snapshots as u64));
-        let remaining_ptr = remaining_count.clone();
+        let state = (repo, ids, ext, remaining_count.clone());
 
-        // Use the stream! macro to generate the state machine automatically
-        let inner = stream! {
-            while let Some(id) = ids.pop() {
-                tracing::debug!(target: "snapshot", "Loading snapshot {}", id.to_short_hex(8));
-                let res = repo.load_snapshot(&id, ext.as_deref()).await;
+        let inner = stream::unfold(state, |(repo, mut ids, ext, remaining)| async move {
+            let id = ids.pop()?;
+            tracing::debug!(target: "snapshot", "Loading snapshot {}", id.to_short_hex(8));
+            let res = repo.load_snapshot(&id, ext.as_deref()).await;
 
-                // Decrement the remaining counter regardless of success
-                remaining_ptr.fetch_sub(1, Ordering::Relaxed);
+            // Decrement the remaining counter regardless of success
+            remaining.fetch_sub(1, Ordering::Relaxed);
 
-                match res {
-                    Ok(snapshot) => yield Ok((id, snapshot)),
-                    Err(e) => yield Err(e),
-                }
-            }
-        };
+            Some((
+                res.map(|snapshot| (id, snapshot)),
+                (repo, ids, ext, remaining),
+            ))
+        });
 
         Self {
             inner: Box::pin(inner),

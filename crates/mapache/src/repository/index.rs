@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::HashSet,
     str::FromStr,
     sync::{
         Arc, OnceLock,
@@ -332,6 +332,8 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Index {
     /// Unique internal ID to identify this specific instance in memory.
     instance_id: u64,
+    /// Approximate access time used to avoid taking the master write lock on hits.
+    last_touched: Arc<AtomicU64>,
 
     /// The file ID of this index on disk (None for pending indices).
     file_id: Option<ID>,
@@ -371,6 +373,7 @@ impl Index {
     pub fn new() -> Self {
         Self {
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            last_touched: Arc::new(AtomicU64::new(0)),
             file_id: None,
             data_ids: BlobMap::new_mutable(),
             tree_ids: BlobMap::new_mutable(),
@@ -914,12 +917,8 @@ struct MasterIndexInner {
     bloom_filter: Option<BloomFilter>,
     /// Cold (lazy-loaded) index metadata: BloomFilter + pack IDs for indices not loaded into RAM.
     cold_metadata: Vec<IndexMetadata>,
-    /// Recency tracking for resident (hot) indices in lazy mode.
-    /// `resident_touch` maps timestamp → instance_id (for eviction: oldest first).
-    /// `touch_order` maps instance_id → timestamp (for O(1) touch update).
-    resident_touch: BTreeMap<u64, u64>,
-    touch_order: HashMap<u64, u64>,
-    next_touch: u64,
+    /// Monotonic clock for approximate hot-index recency tracking.
+    touch_clock: AtomicU64,
     /// File IDs of cold indices being loaded right now. An index is invisible
     /// while in this set, so a lookup that finds no candidate consults it before
     /// reporting "not found" and waits for the promotion instead.
@@ -952,9 +951,7 @@ impl MasterIndex {
                 indices: Vec::with_capacity(1),
                 bloom_filter: None,
                 cold_metadata: Vec::new(),
-                resident_touch: BTreeMap::new(),
-                touch_order: HashMap::new(),
-                next_touch: 0,
+                touch_clock: AtomicU64::new(0),
                 loading: IdSet::default(),
                 pinned: HashSet::default(),
             })),
@@ -976,9 +973,7 @@ impl MasterIndex {
         lock.indices.clear();
         lock.bloom_filter = None;
         lock.cold_metadata.clear();
-        lock.resident_touch.clear();
-        lock.touch_order.clear();
-        lock.next_touch = 0;
+        lock.touch_clock.store(0, Ordering::Relaxed);
         self.pending_blobs.clear();
     }
 
@@ -1161,11 +1156,9 @@ impl MasterIndex {
                 // In lazy mode, promote the hit index to the most-recently-used
                 // position so the blob budget evicts the least-recently-used one.
                 // `loc` is Copy, so we can drop the guard after reading it.
-                let instance_id = idx.instance_id;
-                drop(lock);
                 if matches!(self.index_mode(), IndexMode::Lazy(_)) {
-                    let mut lock = self.inner.write();
-                    Self::record_touch(&mut lock, instance_id);
+                    let touch = lock.touch_clock.fetch_add(1, Ordering::Relaxed);
+                    idx.last_touched.fetch_max(touch, Ordering::Relaxed);
                 }
                 return Some(loc);
             }
@@ -1218,10 +1211,12 @@ impl MasterIndex {
                     file_id.to_short_hex(8));
                 let instance_id = index.instance_id;
                 let mut lock = self.inner.write();
-                lock.indices.push(index);
                 lock.pinned.insert(instance_id);
                 if matches!(self.index_mode(), IndexMode::Lazy(_)) {
-                    Self::record_touch(&mut lock, instance_id);
+                    Self::record_touch(&lock.touch_clock, &index);
+                }
+                lock.indices.push(index);
+                if matches!(self.index_mode(), IndexMode::Lazy(_)) {
                     self.enforce_blob_budget(&mut lock);
                 }
                 // The index is resident now, so it must not be restored as cold.
@@ -1269,41 +1264,30 @@ impl MasterIndex {
             }
         }
 
-        let instance_id = index.instance_id;
-        lock.indices.push(index);
-
         // In lazy mode, track recency and evict the least-recently-used index if
         // the resident pool now exceeds its blob budget.
         if matches!(self.index_mode(), IndexMode::Lazy { .. }) {
-            Self::record_touch(&mut lock, instance_id);
+            Self::record_touch(&lock.touch_clock, &index);
+        }
+        lock.indices.push(index);
+        if matches!(self.index_mode(), IndexMode::Lazy { .. }) {
             self.enforce_blob_budget(&mut lock);
         }
     }
 
-    /// Marks an index with `instance_id` as most-recently-used in the resident
-    /// recency ledger. Pending indices are always ignored for eviction, but we
-    /// still track them so the map stays consistent; only non-pending indices
-    /// are ever eligible as eviction victims.
-    fn record_touch(lock: &mut MasterIndexInner, instance_id: u64) {
-        if let Some(old) = lock.touch_order.insert(instance_id, lock.next_touch) {
-            lock.resident_touch.remove(&old);
-        }
-        lock.resident_touch.insert(lock.next_touch, instance_id);
-        lock.next_touch += 1;
+    /// Marks an index as most-recently-used without taking the master write lock
+    /// on hot lookups.
+    fn record_touch(touch_clock: &AtomicU64, index: &Index) {
+        let touch = touch_clock.fetch_add(1, Ordering::Relaxed);
+        index.last_touched.fetch_max(touch, Ordering::Relaxed);
     }
 
-    /// Rebuild the recency ledger from the current resident `indices` (used
-    /// after a merge replaces every index instance). Existing indices keep
-    /// their relative order; each is stamped as most-recently-used in turn.
+    /// Rebuild approximate recency from resident indices after a merge replaces
+    /// every index instance. Existing indices keep their relative order.
     fn rebuild_recency(lock: &mut MasterIndexInner) {
-        lock.resident_touch.clear();
-        lock.touch_order.clear();
-        lock.next_touch = 0;
-        // Collect the instance_ids first so we don't alias `lock.indices` while
-        // mutating the recency maps through `record_touch`.
-        let instance_ids: Vec<u64> = lock.indices.iter().map(|i| i.instance_id).collect();
-        for instance_id in instance_ids {
-            Self::record_touch(lock, instance_id);
+        lock.touch_clock.store(0, Ordering::Relaxed);
+        for index in &lock.indices {
+            Self::record_touch(&lock.touch_clock, index);
         }
     }
 
@@ -1368,19 +1352,14 @@ impl MasterIndex {
                 break;
             }
             let victim = lock
-                .resident_touch
+                .indices
                 .iter()
-                .find_map(|(&ts, &instance_id)| {
-                    lock.indices
-                        .iter()
-                        .position(|i| {
-                            i.instance_id == instance_id
-                                && i.file_id.is_some()
-                                && !lock.pinned.contains(&i.instance_id)
-                        })
-                        .map(|pos| (ts, pos))
+                .enumerate()
+                .filter(|(_, index)| {
+                    index.file_id.is_some() && !lock.pinned.contains(&index.instance_id)
                 })
-                .map(|(_, pos)| pos);
+                .min_by_key(|(_, index)| index.last_touched.load(Ordering::Relaxed))
+                .map(|(pos, _)| pos);
 
             let Some(pos) = victim else {
                 // No evictable index remains. Accept the overshoot.
@@ -1396,8 +1375,6 @@ impl MasterIndex {
             // is removed and only its lightweight metadata is kept.
             lock.indices.remove(pos);
             lock.cold_metadata.push(cold_meta);
-            lock.touch_order.remove(&instance_id);
-            lock.resident_touch.retain(|_, iid| *iid != instance_id);
         }
     }
 
@@ -1526,20 +1503,20 @@ impl MasterIndex {
                 Ok(size) => size,
                 Err(e) => {
                     let mut lock = self.inner.write();
-                    let instance_id = idx.instance_id;
-                    lock.indices.push(idx);
                     if matches!(self.index_mode(), IndexMode::Lazy(_)) {
-                        Self::record_touch(&mut lock, instance_id);
+                        Self::record_touch(&lock.touch_clock, &idx);
                     }
+                    lock.indices.push(idx);
                     return Err(e);
                 }
             };
             // Put the persisted index back with updated status.
             let mut lock = self.inner.write();
-            let instance_id = idx.instance_id;
+            if matches!(self.index_mode(), IndexMode::Lazy(_)) {
+                Self::record_touch(&lock.touch_clock, &idx);
+            }
             lock.indices.push(idx);
             if matches!(self.index_mode(), IndexMode::Lazy(_)) {
-                Self::record_touch(&mut lock, instance_id);
                 self.enforce_blob_budget(&mut lock);
             }
             Ok(size)
@@ -1583,11 +1560,10 @@ impl MasterIndex {
                 Err(e) => {
                     let mut lock = self.inner.write();
                     for remaining in std::iter::once(idx).chain(iter) {
-                        let instance_id = remaining.instance_id;
-                        lock.indices.push(remaining);
                         if matches!(self.index_mode(), IndexMode::Lazy(_)) {
-                            Self::record_touch(&mut lock, instance_id);
+                            Self::record_touch(&lock.touch_clock, &remaining);
                         }
+                        lock.indices.push(remaining);
                     }
                     return Err(e);
                 }
@@ -1596,10 +1572,11 @@ impl MasterIndex {
 
             // Put the persisted index back.
             let mut lock = self.inner.write();
-            let instance_id = idx.instance_id;
+            if matches!(self.index_mode(), IndexMode::Lazy(_)) {
+                Self::record_touch(&lock.touch_clock, &idx);
+            }
             lock.indices.push(idx);
             if matches!(self.index_mode(), IndexMode::Lazy(_)) {
-                Self::record_touch(&mut lock, instance_id);
                 self.enforce_blob_budget(&mut lock);
             }
         }

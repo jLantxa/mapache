@@ -214,7 +214,7 @@ pub struct CmdArgs {
     #[clap(long, value_parser = clap::value_parser!(u32).range(0..=100))]
     pub ecc: Option<u32>,
 
-    /// Create mountpoint if it does not exist (mount mode only; WinFsp creates it on Windows)
+    /// Create the mountpoint if it does not exist (mount mode; required on Windows)
     #[cfg(feature = "mount")]
     #[arg(short, long, default_value_t = false)]
     pub create: bool,
@@ -1290,7 +1290,7 @@ async fn run_mount(args: &CmdArgs) -> Result<(), BundleError> {
         }
         if !args.create {
             return Err(BundleError::BundleFailed(
-                "mountpoint doesn't exist. use -c to let WinFsp create it.".to_string(),
+                "mountpoint doesn't exist; use -c/--create to let WinFsp create it".to_string(),
             ));
         }
         if !actual_mountpoint
@@ -1497,6 +1497,19 @@ mod tests {
             err.kind(),
             clap::error::ErrorKind::ValueValidation,
             "unexpected error kind: {err}"
+        );
+    }
+
+    #[test]
+    fn allow_other_is_unix_only() {
+        let parsed =
+            BundleArgsParse::try_parse_from(["--mount", "bundle.mapache", "/mp", "--allow-other"]);
+        #[cfg(unix)]
+        assert!(parsed.is_ok() && parsed.unwrap().args.allow_other);
+        #[cfg(windows)]
+        assert_eq!(
+            parsed.unwrap_err().kind(),
+            clap::error::ErrorKind::UnknownArgument
         );
     }
 }

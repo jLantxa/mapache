@@ -1683,7 +1683,7 @@ Bundle-specific options:
 | `--readers <N>` | Parallel readers (default: adaptive) |
 | `--ecc <0-100>` | Enable Reed-Solomon ECC with given overhead percentage |
 | `--calibrate-kdf` | Benchmark Argon2id parameters for this hardware (slow; use once) |
-| `-c, --create` | Create mountpoint if it does not exist (mount mode) |
+| `-c, --create` | Create mountpoint if missing (mount mode; required on Windows, where WinFsp creates it) |
 | `--allow-other` | Allow other users to access the mount (Unix only) |
 | `--metadata-only` | Display file listing without loading contents |
 | `--cache-size-mib <MIB>` | Data cache size (default: 256 MiB, mount mode) |
@@ -1737,7 +1737,7 @@ and do not expose this FUSE option.
 | Flag | Description |
 |---|---|
 | `--allow-other` | Allow other users to access the mount (Unix only) |
-| `-c, --create-mountpoint` | Create the mountpoint if it does not exist (required on Windows) |
+| `-c, --create-mountpoint` | Create mountpoint if missing (required on Windows, where WinFsp creates it) |
 | `--metadata-only` | List files without loading their contents |
 | `--cache-size-mib <MIB>` | Internal data cache size (default: 64 MiB for repos, 256 MiB for bundles) |
 
@@ -2327,7 +2327,7 @@ mapache bundle -m <INPUT.mapache> <MOUNTPOINT> [OPTIONS]
   --readers <N>           Parallel readers (default: adaptive)
   --ecc <0-100>           Enable Reed-Solomon ECC with given overhead percentage
   --calibrate-kdf         Benchmark Argon2id parameters for this hardware (create mode)
-  -c, --create            Create mountpoint (mount mode)
+  -c, --create            Create mountpoint (mount mode; required on Windows)
   --allow-other           Allow other users (mount mode, Unix only)
   --metadata-only         Don't load file contents (mount mode)
   --cache-size-mib <MIB>  Data cache size (mount mode, default: 256)
@@ -2341,7 +2341,7 @@ Mount repository or bundle as a filesystem (FUSE on Unix, WinFsp on Windows).
 mapache mount <MOUNTPOINT> -r <URL>
   -b, --bundle            Force bundle mount
   --allow-other           Allow other users (Unix only)
-  -c, --create-mountpoint Create mountpoint if missing
+  -c, --create-mountpoint Create mountpoint if missing (required on Windows)
   --metadata-only         Don't load file contents
   --cache-size-mib <MIB>  Data cache size (default: 64)
 ```

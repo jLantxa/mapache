@@ -51,7 +51,7 @@ impl ToExitCode for MountError {
         Pass a mount point as the positional argument. Use --bundle to force\n\
         mounting a bundle file and --metadata-only to avoid loading file contents.\n\
         On Linux/macOS this uses FUSE (--allow-other lets other users access\n\
-        the mount); on Windows it uses WinFsp."
+        the mount); on Windows it uses WinFsp, which requires -c/--create-mountpoint."
 )]
 pub struct CmdArgs {
     /// Mount point
@@ -67,7 +67,7 @@ pub struct CmdArgs {
     #[arg(long, value_parser, default_value_t = false)]
     pub allow_other: bool,
 
-    /// Create the mountpoint if it does not exist
+    /// Create the mountpoint if it does not exist (required on Windows; WinFsp creates it)
     #[arg(short, long, value_parser, default_value_t = false)]
     pub create_mountpoint: bool,
 
@@ -254,4 +254,76 @@ async fn mount_bundle(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{commands::CliGlobalArgs, common::config::MapacheConfig};
+
+    #[derive(Parser, Debug)]
+    #[command(no_binary_name = true)]
+    struct MountArgsParse {
+        #[command(flatten)]
+        args: CmdArgs,
+    }
+
+    fn parse(args: &[&str]) -> clap::error::Result<CmdArgs> {
+        Ok(MountArgsParse::try_parse_from(args)?.args)
+    }
+
+    #[test]
+    fn allow_other_is_unix_only() {
+        let parsed = parse(&["/mp", "--allow-other"]);
+        #[cfg(unix)]
+        assert!(parsed.is_ok() && parsed.unwrap().allow_other);
+        #[cfg(windows)]
+        assert_eq!(
+            parsed.unwrap_err().kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mountpoint_validation() {
+        let global =
+            super::super::resolve_global(&CliGlobalArgs::default(), &MapacheConfig::default())
+                .unwrap();
+
+        let base = std::env::temp_dir().join(format!("mapache-mount-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("new");
+
+        // Without -c, WinFsp must not create the mountpoint.
+        let args = parse(&[missing.to_str().unwrap()]).unwrap();
+        assert!(matches!(
+            run(&global, &args).await,
+            Err(MountError::MountFailed(_))
+        ));
+        assert!(!missing.exists());
+
+        // With -c, a missing parent is not created either.
+        let nested = base.join("missing-parent").join("new");
+        let args = parse(&[nested.to_str().unwrap(), "-c"]).unwrap();
+        assert!(matches!(
+            run(&global, &args).await,
+            Err(MountError::MountFailed(_))
+        ));
+        assert!(!nested.parent().unwrap().exists());
+
+        // An existing mountpoint is left untouched.
+        std::fs::create_dir(&missing).unwrap();
+        let args = parse(&[missing.to_str().unwrap(), "-c"]).unwrap();
+        assert!(matches!(
+            run(&global, &args).await,
+            Err(MountError::MountFailed(_))
+        ));
+        assert!(missing.is_dir());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

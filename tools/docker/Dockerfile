@@ -107,15 +107,20 @@ ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1"
 
 COPY build-target.sh /build-target.sh
 COPY entrypoint.sh /entrypoint.sh
-COPY targets /targets
 
-RUN for t in $(awk '!/^#|^$/{print $1}' /targets); do rustup target add "$t"; done
+# CARGO_HOME is the build user's HOME, so make it writable by any UID; rustup
+# and the toolchains are world-readable by default (umask 022). The cargo
+# registry volume and /mapache/build are chowned to the host UID at runtime by
+# entrypoint.sh / prepare_workspace(), so no recursive chmod is needed here.
+RUN chmod 0777 /usr/local/cargo && chmod +x /entrypoint.sh
 
-# Make the toolchain readable/executable by any UID and the caches writable,
-# so the container can run as the (arbitrary) host user instead of root.
-RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo && \
-  chmod -R a+rwX /usr/local/cargo "$XWIN_CACHE_DIR" "$ZIG_GLOBAL_CACHE_DIR" && \
-  chmod +x /entrypoint.sh
+# Targets are passed as a build arg so editing tools/docker/targets never
+# invalidates the expensive toolchain/cache layers above.
+ARG RUST_TARGETS=""
+ARG IMAGE_CONFIG_HASH=""
+RUN for t in $RUST_TARGETS; do rustup target add "$t"; done
+LABEL mapache.rust-targets="$RUST_TARGETS" \
+      mapache.config-hash="$IMAGE_CONFIG_HASH"
 
 WORKDIR /mapache
 ENTRYPOINT ["/entrypoint.sh"]

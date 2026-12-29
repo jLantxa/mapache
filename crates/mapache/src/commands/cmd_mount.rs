@@ -277,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mount")]
     fn allow_other_is_unix_only() {
         let parsed = parse(&["/mp", "--allow-other"]);
         #[cfg(unix)]

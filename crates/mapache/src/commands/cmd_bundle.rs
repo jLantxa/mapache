@@ -1501,6 +1501,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mount")]
     fn allow_other_is_unix_only() {
         let parsed =
             BundleArgsParse::try_parse_from(["--mount", "bundle.mapache", "/mp", "--allow-other"]);

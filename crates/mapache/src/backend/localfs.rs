@@ -958,15 +958,11 @@ mod tests {
         std::fs::create_dir_all(outside_dir.path().join("sub"))?;
         std::fs::write(outside_dir.path().join("sub/file"), b"outside")?;
 
+        let objects_dir = std::fs::canonicalize(repo_dir.path())?.join("objects");
         let local_fs = LocalFS::new(repo_dir.path().to_path_buf());
         let path = Path::new("objects/sub/file");
         assert_eq!(local_fs.read(&Handle::new(path), 0, 0).await?, b"inside");
-        assert!(
-            local_fs
-                .validated_dirs
-                .lock()
-                .contains(&repo_dir.path().join("objects"))
-        );
+        assert!(local_fs.validated_dirs.lock().contains(&objects_dir));
 
         local_fs.remove(Path::new("objects")).await?;
         symlink(outside_dir.path(), repo_dir.path().join("objects"))?;

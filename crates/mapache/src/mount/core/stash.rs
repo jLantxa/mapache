@@ -55,6 +55,7 @@ pub(crate) struct FsNode {
     #[allow(dead_code)]
     pub inode: Ino,
     pub parent: Ino,
+    pub name: String,
     pub attr: FileAttr,
     pub kind: NodeKind,
 }
@@ -76,7 +77,6 @@ pub(crate) enum NodeKind {
 pub(crate) struct Stash {
     ino_counter: u64,
     nodes: BTreeMap<Ino, FsNode>,
-    path_cache: BTreeMap<Ino, BTreeMap<String, Ino>>,
     snapshot_roots: BTreeMap<Ino, PathBuf>,
     created_time: SystemTime,
 }
@@ -91,6 +91,7 @@ impl Stash {
             FsNode {
                 inode: Ino::ROOT,
                 parent: Ino::ROOT,
+                name: String::new(),
                 attr: root_attr,
                 kind: NodeKind::Dir {
                     children: BTreeMap::new(),
@@ -104,7 +105,6 @@ impl Stash {
         Self {
             ino_counter: Ino::ROOT.0,
             nodes,
-            path_cache: BTreeMap::new(),
             snapshot_roots,
             created_time,
         }
@@ -153,7 +153,11 @@ impl Stash {
             let parent_node = self.nodes.get(&parent)?;
             return self.get_attr(parent_node.parent);
         }
-        let ino = self.path_cache.get(&parent)?.get(name).copied()?;
+        let parent_node = self.nodes.get(&parent)?;
+        let NodeKind::Dir { children } = &parent_node.kind else {
+            return None;
+        };
+        let ino = children.get(name).copied()?;
         self.get_attr(ino)
     }
 
@@ -171,52 +175,82 @@ impl Stash {
     pub(crate) fn lookup_by_path(&self, path: &str) -> Option<Ino> {
         let mut ino = Ino::ROOT;
         for component in path.split(['\\', '/']).filter(|s| !s.is_empty()) {
-            ino = *self.path_cache.get(&ino)?.get(component)?;
+            let node = self.nodes.get(&ino)?;
+            let NodeKind::Dir { children } = &node.kind else {
+                return None;
+            };
+            ino = *children.get(component)?;
         }
         Some(ino)
     }
 
     #[cfg(any(unix, test))]
-    pub(crate) fn read_dir(&self, ino: Ino, offset: u64) -> Vec<(Ino, FileKind, String)> {
+    pub(crate) fn read_dir(
+        &self,
+        ino: Ino,
+        offset: u64,
+        mut visit: impl FnMut(FileAttr, &str, u64) -> bool,
+    ) {
         let node = match self.nodes.get(&ino) {
             Some(n) => n,
-            None => return Vec::new(),
+            None => return,
         };
 
-        // Always start with . and ..
-        let mut entries = vec![
-            (node.inode, node.attr.kind, ".".to_string()),
-            (node.parent, FileKind::Directory, "..".to_string()),
-        ];
-
-        // Append children if it is a Dir
-        if let NodeKind::Dir { children } = &node.kind {
-            for (name, &child_ino) in children {
-                if let Some(child) = self.nodes.get(&child_ino) {
-                    entries.push((child_ino, child.attr.kind, name.clone()));
-                }
-            }
+        if offset == 0 && visit(node.attr, ".", 1) {
+            return;
+        }
+        if offset <= 1
+            && let Some(parent) = self.nodes.get(&node.parent)
+            && visit(parent.attr, "..", 2)
+        {
+            return;
         }
 
-        entries.into_iter().skip(offset as usize).collect()
+        let after = if offset > 2 {
+            let Some(previous) = offset
+                .checked_sub(2)
+                .map(Ino)
+                .and_then(|i| self.nodes.get(&i))
+            else {
+                return;
+            };
+            if previous.parent != ino {
+                return;
+            }
+            Some(previous.name.as_str())
+        } else {
+            None
+        };
+
+        self.visit_children_after(ino, after, |attr, name| {
+            visit(attr, name, attr.ino.0.saturating_add(2))
+        });
     }
 
-    /// Returns the node's children without `.` and `..`, sorted by name.
-    #[cfg(any(windows, test))]
-    pub(crate) fn children(&self, ino: Ino) -> Vec<(Ino, FileKind, String)> {
+    /// Visits children strictly after `marker`, in name order.
+    #[cfg(any(unix, windows, test))]
+    pub(crate) fn visit_children_after(
+        &self,
+        ino: Ino,
+        marker: Option<&str>,
+        mut visit: impl FnMut(FileAttr, &str) -> bool,
+    ) {
         let Some(node) = self.nodes.get(&ino) else {
-            return Vec::new();
+            return;
         };
         let NodeKind::Dir { children } = &node.kind else {
-            return Vec::new();
+            return;
         };
-        children
-            .iter()
-            .filter_map(|(name, &child_ino)| {
-                let child = self.nodes.get(&child_ino)?;
-                Some((child_ino, child.attr.kind, name.clone()))
-            })
-            .collect()
+        use std::ops::Bound::{Excluded, Unbounded};
+        for (name, &child_ino) in
+            children.range::<str, _>((marker.map_or(Unbounded, Excluded), Unbounded))
+        {
+            if let Some(child) = self.nodes.get(&child_ino)
+                && visit(child.attr, name)
+            {
+                return;
+            }
+        }
     }
 
     pub(crate) fn read_link(&self, ino: Ino) -> Option<String> {
@@ -252,13 +286,10 @@ impl Stash {
             let node = self.nodes.get(&current)?;
             let parent_ino = node.parent;
             let parent = self.nodes.get(&parent_ino)?;
-            let NodeKind::Dir { children } = &parent.kind else {
+            if !matches!(parent.kind, NodeKind::Dir { .. }) {
                 return None;
-            };
-            let name = children
-                .iter()
-                .find_map(|(name, child_ino)| (*child_ino == current).then(|| name.clone()))?;
-            components.push(name);
+            }
+            components.push(node.name.clone());
             current = parent_ino;
         }
         components.reverse();
@@ -279,15 +310,12 @@ impl Stash {
                 FsNode {
                     inode: child_ino,
                     parent: ino,
+                    name: name.clone(),
                     attr,
                     kind,
                 },
             );
 
-            self.path_cache
-                .entry(ino)
-                .or_default()
-                .insert(name.clone(), child_ino);
             children_map.insert(name, child_ino);
         }
 
@@ -329,15 +357,11 @@ impl Stash {
             FsNode {
                 inode: ino,
                 parent: parent_ino,
+                name: name.clone(),
                 attr,
                 kind,
             },
         );
-
-        self.path_cache
-            .entry(parent_ino)
-            .or_default()
-            .insert(name.clone(), ino);
 
         // Update parent's children list
         if let Some(parent) = self.nodes.get_mut(&parent_ino)
@@ -451,19 +475,33 @@ mod tests {
         assert_eq!(stash.read_link(link).as_deref(), Some("target"));
         assert_eq!(stash.read_link(dir), None);
 
-        let names: Vec<_> = stash
-            .read_dir(Ino::ROOT, 0)
-            .into_iter()
-            .map(|(_, _, name)| name)
-            .collect();
+        let mut names = Vec::new();
+        stash.read_dir(Ino::ROOT, 0, |_, name, _| {
+            names.push(name.to_string());
+            false
+        });
         assert_eq!(names, [".", "..", "dir", "link"]);
 
-        let names: Vec<_> = stash
-            .read_dir(Ino::ROOT, 2)
-            .into_iter()
-            .map(|(_, _, name)| name)
-            .collect();
+        let mut names = Vec::new();
+        stash.read_dir(Ino::ROOT, 2, |_, name, _| {
+            names.push(name.to_string());
+            false
+        });
         assert_eq!(names, ["dir", "link"]);
+
+        let mut names = Vec::new();
+        stash.read_dir(Ino::ROOT, 1, |_, name, _| {
+            names.push(name.to_string());
+            name == ".."
+        });
+        assert_eq!(names, [".."]);
+
+        let mut names = Vec::new();
+        stash.read_dir(Ino::ROOT, dir.0 + 2, |_, name, _| {
+            names.push(name.to_string());
+            false
+        });
+        assert_eq!(names, ["link"]);
 
         match &stash.get_node(lazy).unwrap().kind {
             NodeKind::LazyDir { .. } => {}
@@ -515,11 +553,11 @@ mod tests {
         );
         assert_eq!(stash.get_node(lazy).unwrap().attr.nlink, 4);
 
-        let names: Vec<_> = stash
-            .read_dir(lazy, 0)
-            .into_iter()
-            .map(|(_, _, name)| name)
-            .collect();
+        let mut names = Vec::new();
+        stash.read_dir(lazy, 0, |_, name, _| {
+            names.push(name.to_string());
+            false
+        });
         assert_eq!(names, [".", "..", "a", "b"]);
 
         assert_eq!(stash.get_node(ino_a).unwrap().parent, lazy);
@@ -550,13 +588,19 @@ mod tests {
             None
         );
         assert_eq!(
-            stash
-                .children(ids)
-                .into_iter()
-                .map(|(_, _, n)| n)
-                .collect::<Vec<_>>(),
-            ["latest"]
+            stash.path_components_from(Ino::ROOT, latest),
+            Some(vec![
+                "snapshots".to_string(),
+                "ids".to_string(),
+                "latest".to_string()
+            ])
         );
+        let mut names = Vec::new();
+        stash.visit_children_after(ids, None, |_, name| {
+            names.push(name.to_string());
+            false
+        });
+        assert_eq!(names, ["latest"]);
     }
 
     #[test]

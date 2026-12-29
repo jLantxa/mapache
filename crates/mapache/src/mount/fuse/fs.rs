@@ -239,33 +239,26 @@ impl<L: BlobLoader + ?Sized + 'static> Filesystem for MapacheFS<L> {
     ) {
         tracing::debug!(target: "fuse", "READDIR ino={}, offset={}", ino.0, offset);
         let ino = Ino(ino.0);
-        let entries = self.core.rt_handle().block_on(async {
+        let loaded = self.core.rt_handle().block_on(async {
             if let Err(e) = self.core.ensure_loaded(ino).await {
                 tracing::error!(target: "fuse", "Failed to load directory {}: {}", ino.0, e);
-                return None;
+                return false;
             }
-            Some(self.core.read_dir(ino, offset))
+            true
         });
 
-        let entries = match entries {
-            Some(entries) => entries,
-            None => {
-                reply.error(Errno::EIO);
-                return;
-            }
-        };
-
-        for (i, (child_ino, file_type, name)) in entries.into_iter().enumerate() {
-            let next_offset = offset + (i as u64) + 1;
-            if reply.add(
-                INodeNo(child_ino.0),
-                next_offset,
-                to_file_type(file_type),
-                name,
-            ) {
-                break;
-            }
+        if !loaded {
+            reply.error(Errno::EIO);
+            return;
         }
+        self.core.read_dir(ino, offset, |attr, name, next_offset| {
+            reply.add(
+                INodeNo(attr.ino.0),
+                next_offset,
+                to_file_type(attr.kind),
+                name,
+            )
+        });
         reply.ok();
     }
 

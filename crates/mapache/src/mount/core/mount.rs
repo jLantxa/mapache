@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::{path::Path, sync::Arc, time::SystemTime};
 
 use futures::StreamExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::{
     common::{
@@ -23,6 +23,15 @@ use crate::{
 #[cfg(any(unix, windows, test))]
 use super::FsNode;
 use super::{BlobCache, FileAttr, FileKind, Ino, NodeKind, Stash, TreeCache, node_to_fileattr};
+
+/// Bound cached offsets to roughly 8 MiB of prefix entries plus per-file overhead.
+const MAX_BLOB_PREFIX_CACHE_WEIGHT: u64 = 1 << 20;
+
+fn new_blob_prefix_cache() -> Mutex<utils::collections::Lru<Ino, Option<Arc<Vec<u64>>>>> {
+    Mutex::new(utils::collections::Lru::with_max_weight(
+        MAX_BLOB_PREFIX_CACHE_WEIGHT,
+    ))
+}
 
 pub struct MountOptions {
     #[cfg(unix)]
@@ -47,6 +56,7 @@ pub(crate) struct MountCore<L: BlobLoader + ?Sized> {
     stash: RwLock<Stash>,
     tree_cache: TreeCache<L>,
     blob_cache: BlobCache<L>,
+    blob_prefixes: Mutex<utils::collections::Lru<Ino, Option<Arc<Vec<u64>>>>>,
     metadata_only: bool,
     rt_handle: tokio::runtime::Handle,
     archive_root_tree: Option<ID>,
@@ -65,6 +75,7 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 512),
             blob_cache: BlobCache::new(loader, options.data_cache_size),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: options.metadata_only,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree,
@@ -154,13 +165,23 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
     }
 
     #[cfg(unix)]
-    pub(crate) fn read_dir(&self, ino: Ino, offset: u64) -> Vec<(Ino, FileKind, String)> {
-        self.stash.read().read_dir(ino, offset)
+    pub(crate) fn read_dir(
+        &self,
+        ino: Ino,
+        offset: u64,
+        visit: impl FnMut(FileAttr, &str, u64) -> bool,
+    ) {
+        self.stash.read().read_dir(ino, offset, visit)
     }
 
     #[cfg(windows)]
-    pub(crate) fn children(&self, ino: Ino) -> Vec<(Ino, FileKind, String)> {
-        self.stash.read().children(ino)
+    pub(crate) fn visit_children_after(
+        &self,
+        ino: Ino,
+        marker: Option<&str>,
+        visit: impl FnMut(FileAttr, &str) -> bool,
+    ) {
+        self.stash.read().visit_children_after(ino, marker, visit)
     }
 
     pub(crate) fn read_link(&self, ino: Ino) -> Option<String> {
@@ -449,39 +470,54 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
         // blobs entirely before `offset` can be skipped without loading
         // them. Without the known lengths, reading at `offset` would have
         // to decrypt every blob from the start of the file — O(n) per read.
-        let known_lengths = {
-            let mut lens = Vec::with_capacity(blobs.len());
+        let cached_prefix = { self.blob_prefixes.lock().record_hit(&ino) };
+        let known_prefix = if let Some(prefix) = cached_prefix {
+            prefix.as_ref().clone()
+        } else {
+            let mut prefix = Vec::with_capacity(blobs.len() + 1);
+            prefix.push(0u64);
             let mut all_known = true;
             for blob_id in &blobs {
                 match self.blob_cache.blob_len(blob_id).await? {
-                    Some(len) => lens.push(len),
+                    Some(len) => {
+                        let next = prefix
+                            .last()
+                            .copied()
+                            .unwrap_or_default()
+                            .saturating_add(len);
+                        prefix.push(next);
+                    }
                     None => {
                         all_known = false;
                         break;
                     }
                 }
             }
-            if all_known { Some(lens) } else { None }
+            let computed = all_known.then(|| Arc::new(prefix));
+            let weight = computed
+                .as_ref()
+                .map_or(16, |prefix| prefix.len() as u64 + 16);
+            if weight <= MAX_BLOB_PREFIX_CACHE_WEIGHT {
+                self.blob_prefixes
+                    .lock()
+                    .insert(ino, Arc::new(computed.clone()), weight);
+            }
+            computed
         };
 
-        if let Some(lengths) = known_lengths {
+        if let Some(prefix) = known_prefix {
             // Binary search for the first blob that can intersect the
-            // requested range, using cumulative file offsets.
-            let mut prefix = Vec::with_capacity(lengths.len() + 1);
-            prefix.push(0u64);
-            for len in &lengths {
-                prefix.push(prefix[prefix.len() - 1].saturating_add(*len));
-            }
+            // requested range, using the cached cumulative file offsets.
             let start_blob = prefix
                 .partition_point(|&start| start <= offset)
                 .saturating_sub(1);
             file_pos = prefix[start_blob];
 
-            for (blob_id, blob_len) in blobs.iter().zip(lengths.iter()).skip(start_blob) {
+            for (index, blob_id) in blobs.iter().enumerate().skip(start_blob) {
                 if remaining_size == 0 {
                     break;
                 }
-
+                let blob_len = prefix[index + 1] - prefix[index];
                 let blob_end = file_pos + blob_len;
                 if blob_end <= current_offset {
                     file_pos += blob_len;
@@ -579,7 +615,10 @@ fn path_components(path: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use async_trait::async_trait;
 
@@ -589,6 +628,7 @@ mod tests {
     struct MockLoader {
         blobs: HashMap<ID, Vec<u8>>,
         with_lengths: bool,
+        length_calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -601,6 +641,7 @@ mod tests {
         }
 
         async fn blob_len(&self, id: &ID) -> Result<Option<u64>> {
+            self.length_calls.fetch_add(1, Ordering::Relaxed);
             if self.with_lengths {
                 Ok(self.blobs.get(id).map(|b| b.len() as u64))
             } else {
@@ -627,6 +668,7 @@ mod tests {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 16),
             blob_cache: BlobCache::new(loader, 1 << 20),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: false,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree: None,
@@ -655,6 +697,7 @@ mod tests {
             Arc::new(MockLoader {
                 blobs,
                 with_lengths,
+                length_calls: AtomicUsize::new(0),
             }),
             ids,
             expected,
@@ -665,7 +708,7 @@ mod tests {
     async fn read_parts_spans_blob_boundaries() {
         for with_lengths in [true, false] {
             let (loader, blobs, expected) = loader_with_lengths(with_lengths);
-            let (core, ino) = make_core(loader, blobs);
+            let (core, ino) = make_core(loader.clone(), blobs);
 
             let parts = core.read_parts(ino, 3, 9).await.unwrap();
             assert_eq!(
@@ -674,9 +717,17 @@ mod tests {
                 "known_lengths={with_lengths}"
             );
             assert_eq!(parts_bytes(&parts), &expected[3..12]);
+            assert_eq!(
+                loader.length_calls.load(Ordering::Relaxed),
+                if with_lengths { 3 } else { 1 }
+            );
 
             let parts = core.read_parts(ino, 12, 10).await.unwrap();
             assert_eq!(parts_bytes(&parts), &expected[12..]);
+            assert_eq!(
+                loader.length_calls.load(Ordering::Relaxed),
+                if with_lengths { 3 } else { 1 }
+            );
 
             let parts = core
                 .read_parts(ino, 0, expected.len() as u32)
@@ -793,6 +844,7 @@ mod tests {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 16),
             blob_cache: BlobCache::new(loader, 1 << 20),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: false,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree: None,
@@ -853,6 +905,7 @@ mod tests {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 16),
             blob_cache: BlobCache::new(loader, 1 << 20),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: false,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree: None,
@@ -903,6 +956,7 @@ mod tests {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 16),
             blob_cache: BlobCache::new(loader, 1 << 20),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: false,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree: None,
@@ -983,6 +1037,7 @@ mod tests {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 16),
             blob_cache: BlobCache::new(loader, 1 << 20),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: false,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree: None,
@@ -1046,6 +1101,7 @@ mod tests {
             stash: RwLock::new(stash),
             tree_cache: TreeCache::new(loader.clone(), 16),
             blob_cache: BlobCache::new(loader, 1 << 20),
+            blob_prefixes: new_blob_prefix_cache(),
             metadata_only: false,
             rt_handle: tokio::runtime::Handle::current(),
             archive_root_tree: None,

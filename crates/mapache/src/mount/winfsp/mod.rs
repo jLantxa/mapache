@@ -444,19 +444,23 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
             .filter(|m| !matches!(m.to_string_lossy().as_str(), "." | ".."))
             .map(|m| m.to_string_lossy());
 
-        for (child_ino, _, name) in self.core.children(dir_ino) {
-            if marker_name
-                .as_ref()
-                .is_some_and(|marker| name.as_str() <= marker.as_str())
-            {
-                continue;
-            }
-            let Some(attr) = self.core.get_attr(child_ino) else {
-                continue;
-            };
-            if !reparse::append_dir_entry(buffer, &mut cursor, &self.file_info(&attr)?, &name)? {
-                return Ok(cursor);
-            }
+        let mut append_error = None;
+        self.core
+            .visit_children_after(dir_ino, marker_name.as_deref(), |attr, name| {
+                match self
+                    .file_info(&attr)
+                    .and_then(|info| reparse::append_dir_entry(buffer, &mut cursor, &info, name))
+                {
+                    Ok(true) => false,
+                    Ok(false) => true,
+                    Err(error) => {
+                        append_error = Some(error);
+                        true
+                    }
+                }
+            });
+        if let Some(error) = append_error {
+            return Err(error);
         }
 
         reparse::finalize_dir_buffer(buffer, &mut cursor);

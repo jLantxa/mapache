@@ -25,6 +25,21 @@
 - **Cached backend path validation**: LocalFS and SFTP cache validated
   non-symlink directory prefixes instead of checking every path component on
   each operation.
+- **Faster command execution**: `stats` walks referenced trees once with global
+  deduplication, `sync` lists backend directories and applies deletions
+  concurrently, `forget` resolves and removes snapshots concurrently, `restore`
+  counts work concurrently without redundant metadata lookups, `verify` checks
+  metadata files in parallel and deduplicates the corruption-impact walk,
+  `bundle` export/import/extract load trees concurrently, `clean` batches
+  reference insertions, and `diff` resolves both selectors concurrently.
+- **Faster ID and pack lookups**: ID prefixes are matched directly without hex
+  allocations, `cat` loads the master index only for `tree` and `blob`, pack
+  footers are read in a single range request, and ECC probes are skipped when
+  ECC is disabled.
+- **Smoother streams and UI**: snapshot and serialized tree/node streams prefetch
+  with bounded concurrency and parse tree JSON off the async thread,
+  `NodeDiffStream` overlaps polling of both inputs, the diff screen reloads its
+  index off the UI task, and master index files load with bounded concurrency.
 
 ### Fixed
 

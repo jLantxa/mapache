@@ -1064,7 +1064,11 @@ async fn get_referenced_blobs_and_packs(
 
                 while !stack.is_empty() {
                     check_shutdown(&shutdown_signal)?;
-                    let to_fetch: Vec<_> = std::mem::take(&mut stack);
+                    let mut batch_seen = IdSet::default();
+                    let to_fetch: Vec<_> = std::mem::take(&mut stack)
+                        .into_iter()
+                        .filter(|id| batch_seen.insert(*id))
+                        .collect();
                     let mut fetch_stream = futures::stream::iter(to_fetch)
                         .map(|tree_id| {
                             let repo = repo.clone();
@@ -1115,25 +1119,34 @@ async fn get_referenced_blobs_and_packs(
                             None => continue,
                         };
 
+                        // Batch the inserts for one tree into a single lock
+                        // acquisition instead of contending per blob.
+                        let mut blob_ids = Vec::new();
+                        let mut seen = IdSet::default();
                         for node in tree.nodes {
                             if let Some(subtree_id) = node.tree {
                                 stack.push(subtree_id);
                             }
-
-                            let blobs = match node.blobs {
-                                Some(b) => b,
-                                None => continue,
-                            };
-
-                            for blob_id in blobs {
-                                let (is_new_reference, reference_count) = {
-                                    let mut ref_blobs = referenced_blobs.lock();
-                                    let is_new = ref_blobs.insert(blob_id);
-                                    (is_new, ref_blobs.len() as u64)
-                                };
-                                if !is_new_reference {
-                                    continue;
+                            for blob_id in node.blobs.into_iter().flatten() {
+                                if seen.insert(blob_id) {
+                                    blob_ids.push(blob_id);
                                 }
+                            }
+                        }
+                        if !blob_ids.is_empty() {
+                            let reference_count = {
+                                let mut ref_blobs = referenced_blobs.lock();
+                                let mut inserted_any = false;
+                                for blob_id in blob_ids {
+                                    inserted_any |= ref_blobs.insert(blob_id);
+                                }
+                                if inserted_any {
+                                    ref_blobs.len() as u64
+                                } else {
+                                    0
+                                }
+                            };
+                            if reference_count > 0 {
                                 reporter.update_task(
                                     GcTaskKind::SearchingReferencedBlobs,
                                     reference_count,

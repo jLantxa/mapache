@@ -82,8 +82,11 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), DiffErr
 
             repo.reload_master_index().await?;
 
-            let (src_id, src_snap) = find_use_snapshot(repo.clone(), &args.source)
-                .await
+            let (src_result, tgt_result) = tokio::join!(
+                find_use_snapshot(repo.clone(), &args.source),
+                find_use_snapshot(repo.clone(), &args.target),
+            );
+            let (src_id, src_snap) = src_result
                 .map_err(|e| DiffError::SnapshotNotFound(format!("{}: {}", args.source, e.inner())))?
                 .ok_or_else(|| {
                     DiffError::SnapshotNotFound(format!(
@@ -91,8 +94,7 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), DiffErr
                         args.source
                     ))
                 })?;
-            let (tgt_id, tgt_snap) = find_use_snapshot(repo.clone(), &args.target)
-                .await
+            let (tgt_id, tgt_snap) = tgt_result
                 .map_err(|e| DiffError::SnapshotNotFound(format!("{}: {}", args.target, e.inner())))?
                 .ok_or_else(|| {
                     DiffError::SnapshotNotFound(format!(

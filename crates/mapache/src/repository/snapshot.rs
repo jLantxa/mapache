@@ -20,6 +20,7 @@ use crate::{
     common::{
         ID,
         error::Result,
+        parallelism,
         time::{self, DateTime},
     },
     fs::tree::NodeDiff,
@@ -277,20 +278,27 @@ impl SnapshotStream {
     fn make_stream(repo: Arc<Repository>, ids: Vec<ID>, ext: Option<String>) -> Self {
         let num_snapshots = ids.len();
         let remaining_count = Arc::new(AtomicU64::new(num_snapshots as u64));
-        let state = (repo, ids, ext, remaining_count.clone());
 
-        let inner = stream::unfold(state, |(repo, mut ids, ext, remaining)| async move {
-            let id = ids.pop()?;
-            tracing::debug!(target: "snapshot", "Loading snapshot {}", id.to_short_hex(8));
-            let res = repo.load_snapshot(&id, ext.as_deref()).await;
+        let loaded = stream::iter(ids)
+            .map(move |id| {
+                let repo = repo.clone();
+                let ext = ext.clone();
+                async move {
+                    tracing::debug!(target: "snapshot", "Loading snapshot {}", id.to_short_hex(8));
+                    let res = repo.load_snapshot(&id, ext.as_deref()).await;
+                    res.map(|snapshot| (id, snapshot))
+                }
+            })
+            .buffered(parallelism::plan().snapshot_load_concurrency);
 
-            // Decrement the remaining counter regardless of success
-            remaining.fetch_sub(1, Ordering::Relaxed);
-
-            Some((
-                res.map(|snapshot| (id, snapshot)),
-                (repo, ids, ext, remaining),
-            ))
+        // Decrement the remaining counter as items are yielded, regardless of
+        // success, so `remaining()` keeps its "not yet returned" semantics.
+        let remaining = remaining_count.clone();
+        let inner = stream::unfold((loaded, remaining), |(mut loaded, remaining)| async move {
+            loaded.next().await.map(|item| {
+                remaining.fetch_sub(1, Ordering::Relaxed);
+                (item, (loaded, remaining))
+            })
         });
 
         Self {

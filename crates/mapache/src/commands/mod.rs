@@ -45,7 +45,7 @@ use crate::{
     backend::{BackendOptions, StorageBackend},
     commands::error::CmdError,
     common::{
-        ContentIdType, ID,
+        self, ContentIdType, ID,
         compression_policy::CompressionPolicy,
         config::{self, MapacheConfig, load_config},
         defaults::{
@@ -719,6 +719,17 @@ pub(crate) async fn find_use_snapshot(
     match use_snapshot {
         UseSnapshot::Latest => Ok(SnapshotStream::new(repo.clone()).await?.latest().await?),
         UseSnapshot::SnapshotId(prefix) => {
+            // A full lowercase hex ID names the snapshot file directly, so no
+            // directory listing is needed to resolve the prefix.
+            if prefix.len() == 2 * common::ID_LENGTH
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && let Ok(id) = ID::from_hex(prefix)
+            {
+                let snap = repo.load_snapshot(&id, None).await?;
+                return Ok(Some((id, snap)));
+            }
             let (id, _) = repo.find(ContentIdType::Snapshot, prefix).await?;
             let snap = repo.load_snapshot(&id, None).await?;
             Ok(Some((id, snap)))

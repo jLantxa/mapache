@@ -15,7 +15,7 @@ use crate::{
         defaults::DEFAULT_GC_TOLERANCE,
         defaults::SHORT_SNAPSHOT_ID_LEN,
         error::MapacheError,
-        hooks,
+        hooks, parallelism,
         time::{self, Duration},
     },
     repository::{
@@ -421,14 +421,25 @@ async fn forget_phase(
     let mut forget_ids: IdSet<ID> = IdSet::default();
     if !args.forget.is_empty() {
         tracing::info!(target: "forget", "Forgetting specific snapshots: {:?}", args.forget);
-        let mut resolved_forgets: Vec<(&String, ID)> = Vec::new();
-        for prefix in &args.forget {
-            let (id, _) = repo
-                .find(ContentIdType::Snapshot, prefix)
-                .await
-                .map_err(|_e| ForgetError::ForgetFailed(format!("snapshot not found: {prefix}")))?;
-            forget_ids.insert(id);
-            resolved_forgets.push((prefix, id));
+        use futures::{StreamExt, TryStreamExt, stream};
+        let resolved_forgets: Vec<(&String, ID)> = stream::iter(&args.forget)
+            .map(|prefix| {
+                let repo = repo.clone();
+                async move {
+                    let (id, _) =
+                        repo.find(ContentIdType::Snapshot, prefix)
+                            .await
+                            .map_err(|_e| {
+                                ForgetError::ForgetFailed(format!("snapshot not found: {prefix}"))
+                            })?;
+                    Ok::<_, ForgetError>((prefix, id))
+                }
+            })
+            .buffered(parallelism::plan().list_dir_concurrency)
+            .try_collect()
+            .await?;
+        for (_, id) in &resolved_forgets {
+            forget_ids.insert(*id);
         }
         // An explicitly named snapshot must survive the --host/--tags filters,
         // otherwise the command would silently no-op. Refuse to continue.
@@ -509,32 +520,42 @@ async fn forget_phase(
     if !dry_run && !removed_snapshots.is_empty() {
         tracing::info!(target: "forget", "Updating repository (removing {} snapshots)", removed_snapshots.len());
 
-        for entry in &removed_snapshots {
-            tracing::info!(target: "forget", "Removing snapshot {} ({:?}, tags={:?})", entry.id, entry.snapshot.timestamp, entry.snapshot.tags);
-            if args.force {
-                repo.delete_file(ContentIdType::Snapshot, &entry.id, None)
-                    .await
-                    .map_err(|e| {
-                        ForgetError::ForgetFailed(format!(
-                            "failed to delete snapshot: {}",
-                            e.inner()
-                        ))
-                    })?;
-            } else {
-                repo.set_extension(
-                    ContentIdType::Snapshot,
-                    &entry.id,
-                    Some(REPO_DROPPED_EXTENSION),
-                )
-                .await
-                .map_err(|e| {
-                    ForgetError::ForgetFailed(format!(
-                        "failed to mark snapshot for deletion: {}",
-                        e.inner()
-                    ))
-                })?;
-            }
-        }
+        use futures::{StreamExt, TryStreamExt, stream};
+        stream::iter(&removed_snapshots)
+            .map(|entry| {
+                let repo = repo.clone();
+                let force = args.force;
+                async move {
+                    tracing::info!(target: "forget", "Removing snapshot {} ({:?}, tags={:?})", entry.id, entry.snapshot.timestamp, entry.snapshot.tags);
+                    if force {
+                        repo.delete_file(ContentIdType::Snapshot, &entry.id, None)
+                            .await
+                            .map_err(|e| {
+                                ForgetError::ForgetFailed(format!(
+                                    "failed to delete snapshot: {}",
+                                    e.inner()
+                                ))
+                            })?;
+                    } else {
+                        repo.set_extension(
+                            ContentIdType::Snapshot,
+                            &entry.id,
+                            Some(REPO_DROPPED_EXTENSION),
+                        )
+                        .await
+                        .map_err(|e| {
+                            ForgetError::ForgetFailed(format!(
+                                "failed to mark snapshot for deletion: {}",
+                                e.inner()
+                            ))
+                        })?;
+                    }
+                    Ok::<_, ForgetError>(())
+                }
+            })
+            .buffered(parallelism::plan().sync_concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
     }
 
     if json_output {

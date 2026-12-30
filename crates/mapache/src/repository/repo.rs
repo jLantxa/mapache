@@ -1081,8 +1081,9 @@ impl Repository {
         let size = self.backend.lstat(&path).await?.size;
         self.backend.remove(&path).await?;
 
-        // Also delete .ecc sidecar if it exists (best-effort).
-        if Self::supports_ecc(file_type) {
+        // Also delete .ecc sidecar if it exists (best-effort). Repositories
+        // without ECC enabled never write sidecars, so skip the probe entirely.
+        if Self::supports_ecc(file_type) && self.manifest.ecc().is_some() {
             let ecc_path = path.with_extension(REPO_ECC_EXTENSION);
             if self.backend.path_exists(&ecc_path).await
                 && let Err(e) = self.backend.remove(&ecc_path).await
@@ -1105,7 +1106,7 @@ impl Repository {
         self.backend.rename(&path, &dropped_path).await?;
 
         // Also drop .ecc sidecar if it exists (best-effort).
-        if Self::supports_ecc(file_type) {
+        if Self::supports_ecc(file_type) && self.manifest.ecc().is_some() {
             let ecc_path = path.with_extension(REPO_ECC_EXTENSION);
             if self.backend.path_exists(&ecc_path).await {
                 let ecc_dropped = ecc_path.with_extension(REPO_DROPPED_EXTENSION);

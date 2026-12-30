@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fmt::Display,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,7 +18,7 @@ use crate::{
     backend::{BackendNode, StorageBackend, new_backend_with_prompt},
     commands::{GlobalArgs, ToExitCode, cleanup::CleanupHandler, with_repository_lock},
     common::{BlobType, ID, error::MapacheError, global::GlobalOpts, parallelism},
-    fs::tree::SerializedNodeStream,
+    fs::tree::Tree,
     repository::{
         packer::Packer,
         repo::{
@@ -1002,42 +1002,6 @@ impl SnapshotAnalysis {
                 self.total_encoded_data_size_data.saturating_add(encoded);
         }
     }
-
-    fn merge(&mut self, other: SnapshotAnalysis) {
-        self.total_raw_data_size = self
-            .total_raw_data_size
-            .saturating_add(other.total_raw_data_size);
-        self.total_encoded_data_size = self
-            .total_encoded_data_size
-            .saturating_add(other.total_encoded_data_size);
-        self.num_referenced_blobs = self
-            .num_referenced_blobs
-            .saturating_add(other.num_referenced_blobs);
-        self.num_referenced_data_blobs = self
-            .num_referenced_data_blobs
-            .saturating_add(other.num_referenced_data_blobs);
-        self.num_referenced_tree_blobs = self
-            .num_referenced_tree_blobs
-            .saturating_add(other.num_referenced_tree_blobs);
-
-        self.total_raw_data_size_data = self
-            .total_raw_data_size_data
-            .saturating_add(other.total_raw_data_size_data);
-        self.total_encoded_data_size_data = self
-            .total_encoded_data_size_data
-            .saturating_add(other.total_encoded_data_size_data);
-
-        self.total_raw_data_size_tree = self
-            .total_raw_data_size_tree
-            .saturating_add(other.total_raw_data_size_tree);
-        self.total_encoded_data_size_tree = self
-            .total_encoded_data_size_tree
-            .saturating_add(other.total_encoded_data_size_tree);
-
-        self.total_restorable_bytes = self
-            .total_restorable_bytes
-            .saturating_add(other.total_restorable_bytes);
-    }
 }
 
 async fn analyze_snapshots(
@@ -1052,82 +1016,86 @@ async fn analyze_snapshots(
         return Ok((SnapshotAnalysis::default(), visited));
     }
 
-    // Shared so a blob referenced by several snapshots is only counted once.
     let done = AtomicUsize::new(0);
     on_progress(format!("analyzing snapshots 0/{total}"));
 
-    let partials: Vec<SnapshotAnalysis> = futures::stream::iter(snapshot_ids)
+    let snapshots: Vec<Snapshot> = futures::stream::iter(snapshot_ids)
         .map(|id| {
             let repo = repo.clone();
-            let visited = visited.clone();
             let shutdown_signal = shutdown_signal.clone();
             let done = &done;
             async move {
                 check_interrupted(&shutdown_signal)?;
                 let snapshot = repo.load_snapshot(&id, None).await?;
-                let analysis =
-                    analyze_snapshot(repo, snapshot, visited.as_ref(), &shutdown_signal).await?;
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 on_progress(format!("analyzing snapshots {n}/{total}"));
-                Ok::<_, StatsError>(analysis)
+                Ok::<_, StatsError>(snapshot)
             }
         })
-        .buffer_unordered(parallelism::plan().stats_analysis_concurrency)
+        .buffered(parallelism::plan().stats_analysis_concurrency)
         .try_collect()
         .await?;
 
     let mut totals = SnapshotAnalysis::default();
-    for partial in partials {
-        totals.merge(partial);
-    }
-    Ok((totals, visited))
-}
-
-async fn analyze_snapshot(
-    repo: Arc<Repository>,
-    snapshot: Snapshot,
-    visited: &ShardedIdSet,
-    shutdown_signal: &AtomicBool,
-) -> Result<SnapshotAnalysis, StatsError> {
-    check_interrupted(shutdown_signal)?;
-
-    let acc = SnapshotAnalysis {
+    let mut stack = Vec::new();
+    let mut roots = utils::collections::IdSet::default();
+    for snapshot in snapshots {
         // Sum of snapshot raw bytes, not deduped.
-        total_restorable_bytes: snapshot.size(),
-        ..Default::default()
-    };
-    visited.insert(snapshot.tree);
-
-    let mut stream = SerializedNodeStream::new(
-        repo.clone(),
-        Some(snapshot.tree),
-        PathBuf::new(),
-        None,
-        None,
-    )
-    .await?;
-
-    while let Some(res) = stream.next().await {
-        check_interrupted(shutdown_signal)?;
-        let (_path, stream_node_res_outer) = res?;
-        let node = stream_node_res_outer?.node;
-
-        if let Some(tree_id) = &node.tree {
-            visited.insert(*tree_id);
+        totals.total_restorable_bytes = totals
+            .total_restorable_bytes
+            .saturating_add(snapshot.size());
+        if roots.insert(snapshot.tree) {
+            stack.push(snapshot.tree);
         }
+    }
 
-        if let Some(blobs) = node.blobs {
-            for blob_id in blobs {
-                visited.insert(blob_id);
+    // Global deduplicated BFS over all tree roots. `visited` is shared across
+    // every snapshot and level, so each tree is fetched and walked exactly once
+    // even when many snapshots share unchanged subtrees.
+    on_progress("walking referenced trees".to_string());
+    while !stack.is_empty() {
+        check_interrupted(&shutdown_signal)?;
+        let to_fetch = std::mem::take(&mut stack);
+        let mut fetch_stream = futures::stream::iter(to_fetch)
+            .map(|tree_id| {
+                let repo = repo.clone();
+                let visited = visited.clone();
+                let shutdown_signal = shutdown_signal.clone();
+                async move {
+                    check_interrupted(&shutdown_signal)?;
+                    if !visited.insert(tree_id) {
+                        return Ok(None);
+                    }
+                    let tree = Tree::load_from_repo(repo.as_ref(), &tree_id).await?;
+                    Ok::<_, StatsError>(Some(tree))
+                }
+            })
+            .buffer_unordered(parallelism::plan().stats_analysis_concurrency);
+
+        while let Some(res) = fetch_stream.next().await {
+            let Some(tree) = res? else {
+                continue;
+            };
+            for node in tree.nodes {
+                if let Some(subtree_id) = node.tree {
+                    stack.push(subtree_id);
+                }
+                if let Some(blobs) = node.blobs {
+                    for blob_id in blobs {
+                        visited.insert(blob_id);
+                    }
+                }
             }
         }
     }
 
-    Ok(acc)
+    Ok((totals, visited))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use crate::common::time;
 
     use super::*;

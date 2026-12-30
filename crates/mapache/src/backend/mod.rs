@@ -540,26 +540,31 @@ impl BackendNode {
     }
 }
 
-/// Helper function to perform a recursive crawl of a backend directory.
+/// Helper function to perform a concurrent breadth-first crawl of a backend
+/// directory, returning both files and directories.
 pub async fn read_backend_dir(
     backend: &dyn StorageBackend,
     path: &Path,
 ) -> Result<Vec<BackendNode>> {
+    use futures::stream::{self, StreamExt, TryStreamExt};
+
     let mut nodes = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
+    let mut level: Vec<PathBuf> = vec![path.to_path_buf()];
 
-    while let Some(current) = stack.pop() {
-        let entries = backend.list_dir(&current).await?;
+    while !level.is_empty() {
+        let listings: Vec<Vec<BackendNode>> = stream::iter(level)
+            .map(|dir| async move { backend.list_dir(&dir).await })
+            .buffered(parallelism::plan().list_dir_concurrency)
+            .try_collect()
+            .await?;
 
-        for node in entries {
-            match &node {
-                BackendNode::File(_, _) => {
-                    nodes.push(node);
+        level = Vec::new();
+        for entries in listings {
+            for node in entries {
+                if let BackendNode::Dir(sub_path) = &node {
+                    level.push(sub_path.to_path_buf());
                 }
-                BackendNode::Dir(sub_path) => {
-                    nodes.push(node.clone());
-                    stack.push(sub_path.to_path_buf());
-                }
+                nodes.push(node);
             }
         }
     }

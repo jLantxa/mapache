@@ -338,25 +338,35 @@ async fn sync_backends(
         }
     }
 
-    // Delete obsolete objects first
+    // Delete obsolete objects first. `to_delete` is sorted deepest-first;
+    // `buffered` keeps that order while overlapping backend removals. Backend
+    // `remove` is recursive and idempotent, so concurrent removals are safe.
     if delete && !to_delete.is_empty() {
-        tracing::info!(target: "sync", "Deleting {} obsolete items from destination", to_delete.len());
+        let total_delete = to_delete.len();
+        tracing::info!(target: "sync", "Deleting {} obsolete items from destination", total_delete);
+
+        use futures::stream::{self, StreamExt};
+
+        let mut delete_stream = stream::iter(to_delete)
+            .map(|node| {
+                let shutdown_signal = shutdown_signal.clone();
+                async move {
+                    if shutdown_signal.load(Ordering::Acquire) {
+                        tracing::info!(target: "sync", "Sync delete interrupted by user");
+                        return Err(MapacheError::Interrupted);
+                    }
+
+                    tracing::debug!(target: "sync", "Deleting {:?}", node.path());
+                    dst_backend.remove(node.path()).await
+                }
+            })
+            .buffered(parallelism::plan().sync_concurrency);
 
         if json_out {
-            let total = to_delete.len();
-            for (i, node) in to_delete.iter().enumerate() {
-                if shutdown_signal.load(Ordering::Acquire) {
-                    tracing::info!(target: "sync", "Sync delete interrupted by user");
-                    return Err(MapacheError::Interrupted);
-                }
-
-                tracing::debug!(target: "sync", "Deleting {:?}", node.path());
-                match node {
-                    BackendNode::File(path, _) => dst_backend.remove(path).await?,
-                    BackendNode::Dir(path) => dst_backend.remove(path).await?,
-                }
-
-                let processed = i + 1;
+            let mut processed = 0;
+            while let Some(result) = delete_stream.next().await {
+                result?;
+                processed += 1;
                 #[derive(Serialize)]
                 struct SyncStatusMsg {
                     phase: String,
@@ -368,33 +378,23 @@ async fn sync_backends(
                     &SyncStatusMsg {
                         phase: "delete".to_string(),
                         processed,
-                        total,
+                        total: total_delete,
                     },
                 );
             }
         } else {
-            let delete_progress_bar = ProgressBar::with_draw_target(
-                Some(to_delete.len() as u64),
-                default_bar_draw_target(),
-            )
-            .with_style(
-                default_progress_style()
-                    .template("[{percent} %] [{bar:20.cyan/white}] Deleting files: {pos}/{len}")
-                    .expect("invalid progress bar template for sync delete"),
-            );
+            let delete_progress_bar =
+                ProgressBar::with_draw_target(Some(total_delete as u64), default_bar_draw_target())
+                    .with_style(
+                        default_progress_style()
+                            .template(
+                                "[{percent} %] [{bar:20.cyan/white}] Deleting files: {pos}/{len}",
+                            )
+                            .expect("invalid progress bar template for sync delete"),
+                    );
 
-            for node in to_delete {
-                if shutdown_signal.load(Ordering::Acquire) {
-                    tracing::info!(target: "sync", "Sync delete interrupted by user");
-                    return Err(MapacheError::Interrupted);
-                }
-
-                tracing::debug!(target: "sync", "Deleting {:?}", node.path());
-                match node {
-                    BackendNode::File(path, _) => dst_backend.remove(&path).await?,
-                    BackendNode::Dir(path) => dst_backend.remove(&path).await?,
-                }
-
+            while let Some(result) = delete_stream.next().await {
+                result?;
                 delete_progress_bar.inc(1);
             }
 
@@ -567,22 +567,20 @@ async fn diff(
     spinner.enable_steady_tick(GlobalOpts::progress_refresh_interval());
     spinner.set_message("Reading remote directories...");
 
-    let mut src_nodes: Vec<BackendNode> = backend::read_backend_dir(src_backend, &PathBuf::new())
-        .await?
-        .into_iter()
-        .filter(|n| {
-            let p = n.path();
-            !p.starts_with(LOCKS_DIR) && p != std::path::Path::new(repo::MANIFEST_PATH)
-        })
-        .collect();
-    let mut dst_nodes: Vec<BackendNode> = backend::read_backend_dir(dst_backend, &PathBuf::new())
-        .await?
-        .into_iter()
-        .filter(|n| {
-            let p = n.path();
-            !p.starts_with(LOCKS_DIR) && p != std::path::Path::new(repo::MANIFEST_PATH)
-        })
-        .collect();
+    async fn list_nodes(backend: &dyn StorageBackend) -> Result<Vec<BackendNode>> {
+        let nodes: Vec<BackendNode> = backend::read_backend_dir(backend, &PathBuf::new())
+            .await?
+            .into_iter()
+            .filter(|n| {
+                let p = n.path();
+                !p.starts_with(LOCKS_DIR) && p != std::path::Path::new(repo::MANIFEST_PATH)
+            })
+            .collect();
+        Ok(nodes)
+    }
+
+    let (mut src_nodes, mut dst_nodes) =
+        tokio::try_join!(list_nodes(src_backend), list_nodes(dst_backend))?;
 
     spinner.set_message("Comparing file trees...");
 

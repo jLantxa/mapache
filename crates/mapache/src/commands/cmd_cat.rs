@@ -74,8 +74,6 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), CatErro
             let cleanup_handler = CleanupHandler::new();
             cleanup_handler.add_lock(lock_handle);
 
-            repo.reload_master_index().await?;
-
             match &args.object {
                 Object::Manifest => {
                     let manifest = repo.manifest();
@@ -99,6 +97,7 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), CatErro
                     Ok(())
                 }
                 Object::Tree(prefix) => {
+                    repo.reload_master_index().await?;
                     let index = repo.index();
                     let id = match index.search_prefix(prefix).await? {
                         Some(val) => val,
@@ -121,6 +120,7 @@ pub async fn run(global_args: &GlobalArgs, args: &CmdArgs) -> Result<(), CatErro
                     Ok(())
                 }
                 Object::Blob(prefix) => {
+                    repo.reload_master_index().await?;
                     let index = repo.index();
                     let id = match index.search_prefix(prefix).await? {
                         Some(val) => val,

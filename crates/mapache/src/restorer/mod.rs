@@ -38,9 +38,15 @@ use crate::{
     common::{
         ID,
         error::{MapacheError, Result},
-        sysinfo,
+        parallelism, sysinfo,
     },
-    fs::{filesystem, node::Node, path_exists, tree::SerializedNodeStream},
+    fs::{
+        filesystem,
+        filter::PathFilter,
+        node::Node,
+        path_exists,
+        tree::{SerializedNodeStream, Tree},
+    },
     repository::{repo::Repository, snapshot::Snapshot},
     ui::events::{Event, EventSender, RestoreEvent, RestoreStage, emit_event},
     utils,
@@ -1026,46 +1032,70 @@ impl Restorer {
     }
 
     async fn count_restore_work(&self, tree_id: ID) -> (u64, u64) {
-        let mut node_stream = match SerializedNodeStream::new(
-            self.repo.clone(),
-            Some(tree_id),
-            PathBuf::new(),
+        // Only totals are needed here, so walk tree blobs directly with bounded
+        // concurrency instead of materializing paths through SerializedNodeStream.
+        let filter = Arc::new(PathFilter::new(
             self.opts.include.clone(),
             self.opts.exclude.clone(),
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                emit_event(
-                    &self.event_sender,
-                    Event::Restore(RestoreEvent::Error(format!(
-                        "Failed to create node stream for counting: {e}"
-                    ))),
-                );
-                return (0, 0);
-            }
-        };
+        ));
+        let concurrency = parallelism::plan().index_load_concurrency;
+        let mut frontier: Vec<(Arc<PathBuf>, ID)> = vec![(Arc::new(PathBuf::new()), tree_id)];
         let mut items = 0u64;
         let mut bytes = 0u64;
-        while let Some(node_res) = node_stream.next().await {
+
+        while !frontier.is_empty() {
             if self.shutdown_signal.load(Ordering::Acquire) {
                 return (items, bytes);
             }
 
-            let (_path, stream_node_res) = match node_res {
-                Ok(res) => res,
-                Err(_) => continue,
-            };
-            let stream_node = match stream_node_res {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            let node = stream_node.node;
+            let mut results = futures::stream::iter(std::mem::take(&mut frontier))
+                .map(|(parent, tree_id)| {
+                    let repo = self.repo.clone();
+                    let filter = filter.clone();
+                    async move {
+                        let tree = Tree::load_from_repo(repo.as_ref(), &tree_id).await?;
+                        let mut count = 0u64;
+                        let mut tree_bytes = 0u64;
+                        let mut subtrees = Vec::new();
+                        for node in tree.nodes {
+                            let path = parent.join(&node.name);
+                            if !filter.allow(&path) {
+                                continue;
+                            }
+                            count += 1;
+                            if node.is_file() {
+                                tree_bytes += node.metadata.size;
+                            }
+                            if let Some(subtree_id) = node.tree
+                                && !node.is_symlink()
+                            {
+                                subtrees.push((Arc::new(path), subtree_id));
+                            }
+                        }
+                        Ok::<_, MapacheError>((count, tree_bytes, subtrees))
+                    }
+                })
+                .buffer_unordered(concurrency);
 
-            items += 1;
-            if node.is_file() {
-                bytes += node.metadata.size;
+            while let Some(res) = results.next().await {
+                if self.shutdown_signal.load(Ordering::Acquire) {
+                    return (items, bytes);
+                }
+                match res {
+                    Ok((count, tree_bytes, subtrees)) => {
+                        items += count;
+                        bytes += tree_bytes;
+                        frontier.extend(subtrees);
+                    }
+                    Err(e) => {
+                        emit_event(
+                            &self.event_sender,
+                            Event::Restore(RestoreEvent::Warning(format!(
+                                "Failed to count restore work: {e}"
+                            ))),
+                        );
+                    }
+                }
             }
         }
 

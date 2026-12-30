@@ -1,8 +1,4 @@
-use std::{
-    fs::{self, File},
-    path::Path,
-    sync::Arc,
-};
+use std::{fs::File, path::Path, sync::Arc};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -17,7 +13,7 @@ use crate::{
         error::{MapacheError, Result},
         hash,
     },
-    fs::{self as repo_fs, node::Node},
+    fs::node::Node,
     repository::index::{BlobLocator, MasterIndex},
     restorer::{Restorer, Strategy},
     ui::events::{Event, RestoreEvent, emit_event},
@@ -49,9 +45,20 @@ impl Restorer {
         restore_path: &Path,
         index: Arc<MasterIndex>,
     ) -> Result<RestorePlan> {
-        if !repo_fs::path_exists(restore_path).await {
-            return Ok(RestorePlan::FullRestore);
-        }
+        // A single metadata lookup covers existence, size for content
+        // verification, and mtime/size for the `newer` strategy.
+        let local_metadata = match tokio::fs::symlink_metadata(restore_path).await {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RestorePlan::FullRestore);
+            }
+            Err(e) => {
+                return Err(MapacheError::Internal(format!(
+                    "failed to get metadata for local file {}: {e}",
+                    restore_path.display()
+                )));
+            }
+        };
 
         match self.opts.strategy {
             Strategy::Skip => return Ok(RestorePlan::Skip),
@@ -64,11 +71,7 @@ impl Restorer {
             _ => {}
         }
 
-        if self.opts.verify
-            && node.is_file()
-            && let Ok(local_metadata) = fs::symlink_metadata(restore_path)
-            && local_metadata.len() == node.metadata.size
-        {
+        if self.opts.verify && node.is_file() && local_metadata.len() == node.metadata.size {
             match self.verify_file_content(node, restore_path, index).await {
                 Ok((changed, blob_locators)) => {
                     if changed.is_empty() {
@@ -99,13 +102,6 @@ impl Restorer {
         match self.opts.strategy {
             Strategy::Overwrite => Ok(RestorePlan::FullRestore),
             Strategy::Newer => {
-                let local_metadata = fs::symlink_metadata(restore_path).map_err(|e| {
-                    MapacheError::Internal(format!(
-                        "failed to get metadata for local file {}: {e}",
-                        restore_path.display()
-                    ))
-                })?;
-
                 if let Some(repo_mtime) = node.metadata.modified_time {
                     let local_mtime = local_metadata.modified().map_err(|e| {
                         MapacheError::Internal(format!(
@@ -228,7 +224,10 @@ mod tests {
     use crate::{
         backend::{StorageBackend, mock::MockBackend},
         common::defaults::TEST_REPO_CONFIG,
-        fs::node::{Metadata, NodeType},
+        fs::{
+            self as repo_fs,
+            node::{Metadata, NodeType},
+        },
         repository::repo::{Auth, Repository, THIS_REPOSITORY_VERSION},
         restorer::RestoreOptions,
         ui::events::noop_sender,

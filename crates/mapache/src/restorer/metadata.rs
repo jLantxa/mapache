@@ -100,11 +100,13 @@ impl Restorer {
                     if node.is_dir() {
                         let _ = dir_tx.send((restore_path, node.metadata));
                     } else {
-                        if repo_fs::path_exists(&restore_path).await
-                            && metadata_paths
-                                .as_ref()
-                                .is_none_or(|set| set.contains(&restore_path))
-                        {
+                        // `metadata_paths` is precisely the set of paths created
+                        // in pass 1, so no extra stat is needed for skip/newer.
+                        let should_restore = match &metadata_paths {
+                            Some(set) => set.contains(&restore_path),
+                            None => repo_fs::path_exists(&restore_path).await,
+                        };
+                        if should_restore {
                             super::node_restorer::try_restore_node_metadata(
                                 &node.metadata,
                                 node.is_symlink(),
@@ -133,9 +135,11 @@ impl Restorer {
             if self.shutdown_signal.load(Ordering::Acquire) {
                 return Err(MapacheError::Interrupted);
             }
-            if repo_fs::path_exists(&p).await
-                && metadata_paths.as_ref().is_none_or(|set| set.contains(&p))
-            {
+            let should_restore = match &metadata_paths {
+                Some(set) => set.contains(&p),
+                None => repo_fs::path_exists(&p).await,
+            };
+            if should_restore {
                 super::node_restorer::try_restore_node_metadata(
                     &meta,
                     false,

@@ -794,15 +794,45 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
 
-        // Peek both sides (non-consuming)
-        let p_peek = futures::ready!(Pin::new(&mut this.prev).poll_peek(cx));
-        let n_peek = futures::ready!(Pin::new(&mut this.next).poll_peek(cx));
+        // Poll both sides before returning Pending so that I/O on the slower
+        // stream overlaps with the other one instead of running in lockstep.
+        let p_peek = Pin::new(&mut this.prev).poll_peek(cx);
+        let n_peek = Pin::new(&mut this.next).poll_peek(cx);
+        let (Poll::Ready(p_peek), Poll::Ready(n_peek)) = (p_peek, n_peek) else {
+            return Poll::Pending;
+        };
 
-        match (p_peek, n_peek) {
-            (None, None) => Poll::Ready(None),
+        enum PeekState {
+            End,
+            Err,
+            Ok,
+        }
+        enum Comparison {
+            Less,
+            Equal,
+            Greater,
+            NotApplicable,
+        }
+        let peek_state = |peek: Option<&Result<StreamNodeInfo>>| match peek {
+            None => PeekState::End,
+            Some(Err(_)) => PeekState::Err,
+            Some(Ok(_)) => PeekState::Ok,
+        };
+        let (p_state, n_state) = (peek_state(p_peek), peek_state(n_peek));
+        let comparison = match (p_peek, n_peek) {
+            (Some(Ok((path_p, _))), Some(Ok((path_n, _)))) => match path_p.cmp(path_n) {
+                Ordering::Less => Comparison::Less,
+                Ordering::Equal => Comparison::Equal,
+                Ordering::Greater => Comparison::Greater,
+            },
+            _ => Comparison::NotApplicable,
+        };
+
+        match (p_state, n_state, comparison) {
+            (PeekState::End, PeekState::End, _) => Poll::Ready(None),
 
             // prev errored: consume it and return error
-            (Some(Err(_)), _) => {
+            (PeekState::Err, _, _) => {
                 let item = futures::ready!(Pin::new(&mut this.prev).poll_next(cx));
                 let err = match item {
                     Some(Err(e)) => e,
@@ -816,7 +846,7 @@ where
             }
 
             // next errored: consume it and return error
-            (_, Some(Err(_))) => {
+            (_, PeekState::Err, _) => {
                 let item = futures::ready!(Pin::new(&mut this.next).poll_next(cx));
                 let err = match item {
                     Some(Err(e)) => e,
@@ -830,8 +860,8 @@ where
             }
 
             // both Ok: compare paths
-            (Some(Ok((path_p, _))), Some(Ok((path_n, _)))) => match path_p.cmp(path_n) {
-                Ordering::Less => {
+            (PeekState::Ok, PeekState::Ok, comparison) => match comparison {
+                Comparison::Less => {
                     let item = futures::ready!(Pin::new(&mut this.prev).poll_next(cx));
                     let (path, node_res) = match item {
                         Some(Ok(t)) => t,
@@ -843,7 +873,7 @@ where
                     };
                     Poll::Ready(Some(Ok((path, Some(node_res), None, NodeDiff::Deleted))))
                 }
-                Ordering::Greater => {
+                Comparison::Greater => {
                     let item = futures::ready!(Pin::new(&mut this.next).poll_next(cx));
                     let (path, node_res) = match item {
                         Some(Ok(t)) => t,
@@ -855,7 +885,7 @@ where
                     };
                     Poll::Ready(Some(Ok((path, None, Some(node_res), NodeDiff::New))))
                 }
-                Ordering::Equal => {
+                Comparison::Equal => {
                     let p_item = futures::ready!(Pin::new(&mut this.prev).poll_next(cx));
                     let n_item = futures::ready!(Pin::new(&mut this.next).poll_next(cx));
 
@@ -889,10 +919,13 @@ where
 
                     Poll::Ready(Some(Ok((path, Some(node_p_res), Some(node_n_res), diff))))
                 }
+                Comparison::NotApplicable => Poll::Ready(Some(Err(MapacheError::Internal(
+                    "stream state inconsistency while comparing 'previous' and 'next'".to_string(),
+                )))),
             },
 
             // only prev left
-            (Some(Ok(_)), None) => {
+            (PeekState::Ok, PeekState::End, _) => {
                 let item = futures::ready!(Pin::new(&mut this.prev).poll_next(cx));
                 let (path, node_res) = match item {
                     Some(Ok(t)) => t,
@@ -906,7 +939,7 @@ where
             }
 
             // only next left
-            (None, Some(Ok(_))) => {
+            (PeekState::End, PeekState::Ok, _) => {
                 let item = futures::ready!(Pin::new(&mut this.next).poll_next(cx));
                 let (path, node_res) = match item {
                     Some(Ok(t)) => t,
@@ -1528,6 +1561,35 @@ mod tests {
         assert_eq!(diffs[5].as_ref().unwrap().3, NodeDiff::Unchanged);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_diff_polls_both_streams_while_one_is_pending() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
+
+        let next_polls = Arc::new(AtomicUsize::new(0));
+        let polls = next_polls.clone();
+        let next = futures::stream::poll_fn(move |_cx| {
+            polls.fetch_add(1, AtomicOrdering::SeqCst);
+            Poll::Ready(Some(Ok((
+                PathBuf::from("a"),
+                Ok(StreamNode {
+                    node: Node::default(),
+                    num_children: 0,
+                }),
+            ))))
+        });
+        let prev = futures::stream::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            Poll::<Option<Result<StreamNodeInfo>>>::Pending
+        });
+
+        let mut diff = NodeDiffStream::new(prev, next);
+        assert!(futures::poll!(diff.next()).is_pending());
+        assert!(next_polls.load(AtomicOrdering::SeqCst) >= 1);
     }
 
     #[tokio::test]

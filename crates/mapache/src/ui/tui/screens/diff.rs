@@ -633,8 +633,6 @@ impl DiffScreen {
 #[async_trait]
 impl Screen for DiffScreen {
     async fn on_become_active(&mut self) -> Result<()> {
-        self.repo.reload_master_index().await?;
-
         // A new diff supersedes any load still in flight.
         if let Some(handle) = self.diff_task.take() {
             handle.abort();
@@ -650,7 +648,11 @@ impl Screen for DiffScreen {
         let toasts = self.toasts.clone();
 
         self.diff_task = Some(tokio::spawn(async move {
-            let result = Self::diff_entries(repo, snapshots, source_idx, target_idx, toasts).await;
+            let result = async {
+                repo.reload_master_index().await?;
+                Self::diff_entries(repo, snapshots, source_idx, target_idx, toasts).await
+            }
+            .await;
             let _ = tx.send(result);
         }));
 

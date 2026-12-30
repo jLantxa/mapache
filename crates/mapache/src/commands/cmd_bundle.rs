@@ -6,7 +6,7 @@ use std::{
 };
 
 use clap::{ArgGroup, Args};
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use indicatif::{ProgressBar, ProgressState};
 use parking_lot::Mutex;
 
@@ -675,48 +675,63 @@ async fn export_snapshot_impl(
         }
 
         let mut blob_list: Vec<(ID, BlobType)> = Vec::new();
-        let mut tree_stack: Vec<ID> = Vec::new();
+        let mut frontier: Vec<ID> = vec![snapshot.tree];
         let mut visited_trees: IdSet<ID> = IdSet::default();
         let mut visited_blobs: IdSet<ID> = IdSet::default();
         let mut total_bytes: u64 = 0;
         let index = repo.index();
 
-        tree_stack.push(snapshot.tree);
+        // Load trees level by level with bounded concurrency; dedup ensures
+        // shared subtrees are still fetched only once.
+        while !frontier.is_empty() {
+            let mut batch_seen = IdSet::default();
+            let batch: Vec<ID> = frontier
+                .drain(..)
+                .filter(|id| batch_seen.insert(*id) && visited_trees.insert(*id))
+                .collect();
+            let mut results = stream::iter(batch)
+                .map(|tree_id| {
+                    let repo = repo.clone();
+                    let index = index.clone();
+                    async move {
+                        let raw_length = index
+                            .get(&tree_id)
+                            .await?
+                            .map(|loc| loc.raw_length as u64)
+                            .unwrap_or(0);
+                        let tree = Tree::load_from_repo(repo.as_ref(), &tree_id)
+                            .await
+                            .map_err(|e| {
+                                MapacheError::Repo(format!(
+                                    "failed to load tree {}: {}",
+                                    tree_id, e
+                                ))
+                            })?;
+                        Ok::<_, MapacheError>((tree_id, raw_length, tree))
+                    }
+                })
+                .buffered(readers);
 
-        while let Some(tree_id) = tree_stack.pop() {
-            if !visited_trees.insert(tree_id) {
-                continue;
-            }
-            blob_list.push((tree_id, BlobType::Tree));
-            if let Some(loc) = index.get(&tree_id).await? {
-                total_bytes += loc.raw_length as u64;
-            }
+            while let Some(res) = results.next().await {
+                let (tree_id, raw_length, tree) = res?;
+                blob_list.push((tree_id, BlobType::Tree));
+                total_bytes += raw_length;
 
-            match Tree::load_from_repo(repo.as_ref(), &tree_id).await {
-                Ok(tree) => {
-                    for node in tree.nodes {
-                        if let Some(subtree_id) = node.tree {
-                            tree_stack.push(subtree_id);
-                        }
-                        if let Some(blob_ids) = node.blobs {
-                            for blob_id in blob_ids {
-                                if !visited_blobs.insert(blob_id) {
-                                    continue;
-                                }
-                                blob_list.push((blob_id, BlobType::Data));
-                                if let Some(loc) = index.get(&blob_id).await? {
-                                    total_bytes += loc.raw_length as u64;
-                                }
+                for node in tree.nodes {
+                    if let Some(subtree_id) = node.tree {
+                        frontier.push(subtree_id);
+                    }
+                    if let Some(blob_ids) = node.blobs {
+                        for blob_id in blob_ids {
+                            if !visited_blobs.insert(blob_id) {
+                                continue;
                             }
+                            if let Some(loc) = index.get(&blob_id).await? {
+                                total_bytes += loc.raw_length as u64;
+                            }
+                            blob_list.push((blob_id, BlobType::Data));
                         }
                     }
-                }
-                Err(e) => {
-                    return Err(MapacheError::Repo(format!(
-                        "failed to load tree {}: {}",
-                        tree_id, e
-                    ))
-                    .into());
                 }
             }
         }
@@ -955,12 +970,22 @@ async fn run_import_bundle(
     // skip a blob the repo genuinely lacks, and the imported snapshot would then
     // reference a blob that was never imported.
     let dest_index = repo.index();
-    let mut to_import: Vec<BundleIndexEntry> = Vec::with_capacity(bundle_index.entries.len());
-    for entry in &bundle_index.entries {
-        if dest_index.get(&entry.id).await?.is_none() {
-            to_import.push(entry.clone());
-        }
-    }
+    let to_import: Vec<BundleIndexEntry> = stream::iter(bundle_index.entries.iter().cloned())
+        .map(|entry| {
+            let dest_index = dest_index.clone();
+            async move {
+                let missing = dest_index.get(&entry.id).await?.is_none();
+                Ok::<_, MapacheError>((missing, entry))
+            }
+        })
+        .buffered(readers)
+        .try_fold(Vec::new(), |mut acc, (missing, entry)| async move {
+            if missing {
+                acc.push(entry);
+            }
+            Ok(acc)
+        })
+        .await?;
 
     let skipped = total_blobs - to_import.len();
     let import_bytes: u64 = to_import.iter().map(|e| e.raw_length as u64).sum();

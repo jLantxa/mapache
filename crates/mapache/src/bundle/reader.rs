@@ -19,7 +19,7 @@ use crate::{
     common::{
         self, ID,
         error::{MapacheError, Result},
-        kdf,
+        kdf, parallelism,
         traits::BlobLoader,
     },
     ecc,
@@ -413,26 +413,47 @@ pub async fn scan_bundle_tree<L>(loader: Arc<L>, tree_id: &ID) -> Result<(usize,
 where
     L: BlobLoader + ?Sized + 'static,
 {
+    let concurrency = parallelism::plan().bundle_stream_concurrency;
+    let mut visited = crate::utils::collections::IdSet::default();
+    let mut frontier = vec![*tree_id];
     let mut total_items = 0;
     let mut total_bytes = 0;
-    let mut stack = vec![*tree_id];
 
-    while let Some(current_id) = stack.pop() {
-        let data = loader
-            .load_blob(&current_id)
-            .await
-            .map_err(|e| MapacheError::Repo(format!("failed to load tree: {e}")))?;
-        let tree: Tree = serde_json::from_slice(&data)
-            .map_err(|e| MapacheError::Repo(format!("failed to parse tree: {e}")))?;
-
-        for node in tree.nodes {
-            total_items += 1;
-            if node.is_dir() {
-                if let Some(subtree_id) = node.tree {
-                    stack.push(subtree_id);
+    while !frontier.is_empty() {
+        let mut batch_seen = crate::utils::collections::IdSet::default();
+        let batch: Vec<ID> = frontier
+            .drain(..)
+            .filter(|id| batch_seen.insert(*id) && visited.insert(*id))
+            .collect();
+        let mut results = futures::stream::iter(batch)
+            .map(|current_id| {
+                let loader = loader.clone();
+                async move {
+                    let data = loader
+                        .load_blob(&current_id)
+                        .await
+                        .map_err(|e| MapacheError::Repo(format!("failed to load tree: {e}")))?;
+                    let tree: Tree = tokio::task::spawn_blocking(move || {
+                        serde_json::from_slice(&data)
+                            .map_err(|e| MapacheError::Repo(format!("failed to parse tree: {e}")))
+                    })
+                    .await
+                    .map_err(|e| MapacheError::Repo(format!("tree parse task panicked: {e}")))??;
+                    Ok::<_, MapacheError>(tree)
                 }
-            } else if node.is_file() {
-                total_bytes += node.metadata.size;
+            })
+            .buffered(concurrency);
+
+        while let Some(res) = results.next().await {
+            for node in res?.nodes {
+                total_items += 1;
+                if node.is_dir() {
+                    if let Some(subtree_id) = node.tree {
+                        frontier.push(subtree_id);
+                    }
+                } else if node.is_file() {
+                    total_bytes += node.metadata.size;
+                }
             }
         }
     }
@@ -458,67 +479,91 @@ where
     let root_id_val = *root_id;
 
     let walk_task = tokio::spawn(async move {
-        let mut stack = vec![(dest_clone, root_id_val)];
-        while let Some((current_dest, current_id)) = stack.pop() {
-            let data = match loader_clone.load_blob(&current_id).await {
-                Ok(d) => d,
-                Err(e) => {
-                    sender_clone(Event::Backup(BackupEvent::Error(format!(
-                        "failed to load tree {}: {}",
-                        current_id, e
-                    ))));
-                    continue;
-                }
-            };
-            let tree: Tree = match serde_json::from_slice(&data) {
-                Ok(t) => t,
-                Err(e) => {
-                    sender_clone(Event::Backup(BackupEvent::Error(format!(
-                        "failed to parse tree {}: {}",
-                        current_id, e
-                    ))));
-                    continue;
-                }
-            };
+        let mut frontier = vec![(dest_clone, root_id_val)];
+        let concurrency = workers.max(1);
 
-            for node in tree.nodes {
-                let node_path = match secure_join(&current_dest, Path::new(&node.name)) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        sender_clone(Event::Backup(BackupEvent::Error(format!(
-                            "skipping node {}: {}",
-                            node.name, e
-                        ))));
-                        continue;
-                    }
-                };
-                if node.is_dir() {
-                    if let Err(e) = std::fs::create_dir_all(&node_path) {
-                        sender_clone(Event::Backup(BackupEvent::Warning(format!(
-                            "failed to create directory {}: {}",
-                            node_path.display(),
-                            e
-                        ))));
-                    }
-                    if let Err(e) = dir_tx
-                        .send((node_path.clone(), node.metadata.clone()))
+        while !frontier.is_empty() {
+            let mut results = futures::stream::iter(std::mem::take(&mut frontier))
+                .map(|(current_dest, current_id)| {
+                    let loader = loader_clone.clone();
+                    let sender = sender_clone.clone();
+                    async move {
+                        let data = match loader.load_blob(&current_id).await {
+                            Ok(d) => d,
+                            Err(e) => {
+                                sender(Event::Backup(BackupEvent::Error(format!(
+                                    "failed to load tree {}: {}",
+                                    current_id, e
+                                ))));
+                                return None;
+                            }
+                        };
+                        let tree: Tree = match tokio::task::spawn_blocking(move || {
+                            serde_json::from_slice(&data)
+                        })
                         .await
-                    {
-                        sender_clone(Event::Backup(BackupEvent::Warning(format!(
-                            "internal channel error (dir): {}",
+                        {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => {
+                                sender(Event::Backup(BackupEvent::Error(format!(
+                                    "failed to parse tree {}: {}",
+                                    current_id, e
+                                ))));
+                                return None;
+                            }
+                            Err(e) => {
+                                sender(Event::Backup(BackupEvent::Error(format!(
+                                    "tree parse task {}: {} panicked",
+                                    current_id, e
+                                ))));
+                                return None;
+                            }
+                        };
+                        Some((current_dest, tree))
+                    }
+                })
+                .buffered(concurrency);
+
+            while let Some(Some((current_dest, tree))) = results.next().await {
+                for node in tree.nodes {
+                    let node_path = match secure_join(&current_dest, Path::new(&node.name)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            sender_clone(Event::Backup(BackupEvent::Error(format!(
+                                "skipping node {}: {}",
+                                node.name, e
+                            ))));
+                            continue;
+                        }
+                    };
+                    if node.is_dir() {
+                        if let Err(e) = std::fs::create_dir_all(&node_path) {
+                            sender_clone(Event::Backup(BackupEvent::Warning(format!(
+                                "failed to create directory {}: {}",
+                                node_path.display(),
+                                e
+                            ))));
+                        }
+                        if let Err(e) = dir_tx
+                            .send((node_path.clone(), node.metadata.clone()))
+                            .await
+                        {
+                            sender_clone(Event::Backup(BackupEvent::Warning(format!(
+                                "internal channel error (dir): {}",
+                                e
+                            ))));
+                        }
+                        if let Some(subtree_id) = node.tree {
+                            frontier.push((node_path.clone(), subtree_id));
+                        }
+                    }
+                    if let Err(e) = tx.send((node_path, node)).await {
+                        sender_clone(Event::Backup(BackupEvent::Error(format!(
+                            "internal channel error: {}",
                             e
                         ))));
+                        return;
                     }
-                    if let Some(subtree_id) = node.tree {
-                        stack.push((node_path.clone(), subtree_id));
-                    }
-                }
-                if let Err(e) = tx.send((node_path, node)).await {
-                    sender_clone(Event::Backup(BackupEvent::Error(format!(
-                        "internal channel error: {}",
-                        e
-                    ))));
-                    break;
                 }
             }
         }

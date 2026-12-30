@@ -845,6 +845,18 @@ impl SftpBackend {
         Ok(())
     }
 
+    // Concurrent removals can delete an entry while a recursive removal is in
+    // progress, so NoSuchFile is treated as success at every step.
+    fn remove_error(e: SftpClientError, full_path: &Path, what: &str) -> Option<MapacheError> {
+        match e {
+            SftpClientError::Status(status) if status.status_code == StatusCode::NoSuchFile => None,
+            e => Some(MapacheError::Backend(format!(
+                "failed to {what} {:?} in sftp backend: {}",
+                full_path, e
+            ))),
+        }
+    }
+
     async fn remove_recursively_full(sftp: &SftpSession, full_path: &Path) -> Result<()> {
         let path_str = full_path.to_string_lossy().to_string();
         let meta = match sftp.symlink_metadata(&path_str).await {
@@ -864,12 +876,12 @@ impl SftpBackend {
 
         // Never chmod or recurse through a symlink: remove the link itself.
         if meta.file_type().is_symlink() {
-            return sftp.remove_file(&path_str).await.map_err(|e| {
-                MapacheError::Backend(format!(
-                    "failed to remove symlink {:?} in sftp backend: {}",
-                    full_path, e
-                ))
-            });
+            if let Err(e) = sftp.remove_file(&path_str).await
+                && let Some(err) = Self::remove_error(e, full_path, "remove symlink")
+            {
+                return Err(err);
+            }
+            return Ok(());
         }
 
         if let Err(e) = Self::set_readonly_status_full(sftp, full_path, false).await {
@@ -877,19 +889,22 @@ impl SftpBackend {
         }
 
         if meta.is_file() {
-            return sftp.remove_file(&path_str).await.map_err(|e| {
-                MapacheError::Backend(format!(
-                    "failed to remove file {:?} in sftp backend: {}",
-                    full_path, e
-                ))
-            });
+            if let Err(e) = sftp.remove_file(&path_str).await
+                && let Some(err) = Self::remove_error(e, full_path, "remove file")
+            {
+                return Err(err);
+            }
+            return Ok(());
         }
 
         if meta.is_dir() {
-            let entries = sftp
-                .read_dir(&path_str)
-                .await
-                .map_err(|e| MapacheError::Backend(e.to_string()))?;
+            let entries = match sftp.read_dir(&path_str).await {
+                Ok(entries) => entries,
+                Err(e) => match Self::remove_error(e, full_path, "read directory") {
+                    Some(err) => return Err(err),
+                    None => return Ok(()),
+                },
+            };
             for entry in entries {
                 let name = entry.file_name();
                 if name == "." || name == ".." {
@@ -898,12 +913,12 @@ impl SftpBackend {
                 let p = full_path.join(name);
                 Box::pin(Self::remove_recursively_full(sftp, &p)).await?;
             }
-            return sftp.remove_dir(&path_str).await.map_err(|e| {
-                MapacheError::Backend(format!(
-                    "failed to remove directory {:?} in sftp backend: {}",
-                    full_path, e
-                ))
-            });
+            if let Err(e) = sftp.remove_dir(&path_str).await
+                && let Some(err) = Self::remove_error(e, full_path, "remove directory")
+            {
+                return Err(err);
+            }
+            return Ok(());
         }
 
         // Fallback

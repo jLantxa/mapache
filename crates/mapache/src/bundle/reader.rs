@@ -524,7 +524,10 @@ where
                 })
                 .buffered(concurrency);
 
-            while let Some(Some((current_dest, tree))) = results.next().await {
+            while let Some(item) = results.next().await {
+                let Some((current_dest, tree)) = item else {
+                    continue;
+                };
                 for node in tree.nodes {
                     let node_path = match secure_join(&current_dest, Path::new(&node.name)) {
                         Ok(p) => p,

@@ -279,7 +279,8 @@ impl SnapshotStream {
         let num_snapshots = ids.len();
         let remaining_count = Arc::new(AtomicU64::new(num_snapshots as u64));
 
-        let loaded = stream::iter(ids)
+        // Preserve the original LIFO emission order while overlapping loads.
+        let loaded = stream::iter(ids.into_iter().rev())
             .map(move |id| {
                 let repo = repo.clone();
                 let ext = ext.clone();

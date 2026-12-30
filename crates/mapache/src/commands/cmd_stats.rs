@@ -1052,7 +1052,8 @@ async fn analyze_snapshots(
     // Global deduplicated BFS over all tree roots. `visited` is shared across
     // every snapshot and level, so each tree is fetched and walked exactly once
     // even when many snapshots share unchanged subtrees.
-    on_progress("walking referenced trees".to_string());
+    let mut walked = 0usize;
+    on_progress(format!("walking referenced trees {walked}"));
     while !stack.is_empty() {
         check_interrupted(&shutdown_signal)?;
         let to_fetch = std::mem::take(&mut stack);
@@ -1076,6 +1077,8 @@ async fn analyze_snapshots(
             let Some(tree) = res? else {
                 continue;
             };
+            walked += 1;
+            on_progress(format!("walking referenced trees {walked}"));
             for node in tree.nodes {
                 if let Some(subtree_id) = node.tree {
                     stack.push(subtree_id);

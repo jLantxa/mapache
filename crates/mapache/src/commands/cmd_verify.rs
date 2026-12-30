@@ -630,32 +630,46 @@ pub async fn run_with_repo(
         struct TreeImpact {
             snapshots: Vec<ID>,
             affected: Vec<(ID, PathBuf)>,
+            children: Vec<(ID, PathBuf)>,
+        }
+
+        fn attach_snapshot(
+            visited: &mut HashMap<(ID, PathBuf), TreeImpact>,
+            key: &(ID, PathBuf),
+            snapshot_id: &ID,
+            reporter: &dyn VerifyReporter,
+            json_out: bool,
+        ) {
+            let mut queue = vec![key.clone()];
+            while let Some(k) = queue.pop() {
+                let Some(impact) = visited.get_mut(&k) else {
+                    continue;
+                };
+                if impact.snapshots.contains(snapshot_id) {
+                    continue;
+                }
+                emit_corruption_impact(&impact.affected, snapshot_id, reporter, json_out);
+                impact.snapshots.push(*snapshot_id);
+                queue.extend(impact.children.iter().cloned());
+            }
         }
 
         let mut visited: HashMap<(ID, PathBuf), TreeImpact> = HashMap::new();
         let mut frontier: VecDeque<(ID, PathBuf)> = VecDeque::new();
         for (snapshot_id, snapshot) in &snapshots_to_analyze {
             let key = (snapshot.tree, PathBuf::new());
-            if let Some(impact) = visited.get_mut(&key) {
-                if !impact.snapshots.contains(snapshot_id) {
-                    emit_corruption_impact(
-                        &impact.affected,
-                        snapshot_id,
-                        reporter.as_ref(),
-                        json_out,
-                    );
-                    impact.snapshots.push(*snapshot_id);
-                }
-            } else {
+            if !visited.contains_key(&key) {
                 visited.insert(
                     key.clone(),
                     TreeImpact {
-                        snapshots: vec![*snapshot_id],
+                        snapshots: Vec::new(),
                         affected: Vec::new(),
+                        children: Vec::new(),
                     },
                 );
-                frontier.push_back(key);
+                frontier.push_back(key.clone());
             }
+            attach_snapshot(&mut visited, &key, snapshot_id, reporter.as_ref(), json_out);
         }
 
         let mut traversal_errors = Vec::new();
@@ -692,6 +706,7 @@ pub async fn run_with_repo(
                         std::mem::take(&mut impact.affected),
                     )
                 };
+                let mut children = Vec::new();
 
                 for node in tree.nodes {
                     let path = key.1.join(&node.name);
@@ -714,35 +729,33 @@ pub async fn run_with_repo(
                         && !node.is_symlink()
                     {
                         let child_key = (subtree_id, path);
-                        if let Some(impact) = visited.get_mut(&child_key) {
-                            for snapshot_id in &snapshot_ids {
-                                if !impact.snapshots.contains(snapshot_id) {
-                                    emit_corruption_impact(
-                                        &impact.affected,
-                                        snapshot_id,
-                                        reporter.as_ref(),
-                                        json_out,
-                                    );
-                                    impact.snapshots.push(*snapshot_id);
-                                }
-                            }
-                        } else {
+                        children.push(child_key.clone());
+                        if !visited.contains_key(&child_key) {
                             visited.insert(
                                 child_key.clone(),
                                 TreeImpact {
-                                    snapshots: snapshot_ids.clone(),
+                                    snapshots: Vec::new(),
                                     affected: Vec::new(),
+                                    children: Vec::new(),
                                 },
                             );
-                            frontier.push_back(child_key);
+                            frontier.push_back(child_key.clone());
+                        }
+                        for snapshot_id in &snapshot_ids {
+                            attach_snapshot(
+                                &mut visited,
+                                &child_key,
+                                snapshot_id,
+                                reporter.as_ref(),
+                                json_out,
+                            );
                         }
                     }
                 }
 
-                visited
-                    .get_mut(&key)
-                    .expect("frontier key is in visited")
-                    .affected = affected;
+                let impact = visited.get_mut(&key).expect("frontier key is in visited");
+                impact.affected = affected;
+                impact.children = children;
             }
         }
 

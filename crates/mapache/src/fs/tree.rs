@@ -864,10 +864,14 @@ where
 
         // Poll both sides before returning Pending so that I/O on the slower
         // stream overlaps with the other one instead of running in lockstep.
+        // A ready error is propagated without waiting for the other side.
         let p_peek = Pin::new(&mut this.prev).poll_peek(cx);
         let n_peek = Pin::new(&mut this.next).poll_peek(cx);
-        let (Poll::Ready(p_peek), Poll::Ready(n_peek)) = (p_peek, n_peek) else {
-            return Poll::Pending;
+        let (p_peek, n_peek) = match (p_peek, n_peek) {
+            (Poll::Ready(p), Poll::Ready(n)) => (p, n),
+            (Poll::Ready(p_err @ Some(Err(_))), Poll::Pending) => (p_err, None),
+            (Poll::Pending, Poll::Ready(n_err @ Some(Err(_)))) => (None, n_err),
+            _ => return Poll::Pending,
         };
 
         enum PeekState {

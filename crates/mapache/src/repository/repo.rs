@@ -7,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
@@ -1728,14 +1728,17 @@ impl Repository {
                 return Ok(());
             }
 
-            let mut new_indices = Vec::with_capacity(new_files.len());
-            for (file_path, file_id) in new_files {
-                let index_file = self.read_index_file(&file_path, file_id).await?;
-                new_indices.push(Index::from_index_file(index_file, file_id));
-            }
+            // Keep input order so newer additions become more recent in lazy
+            // mode and the existing LRU budget evicts correctly.
+            let new_indices: Vec<Index> = stream::iter(new_files)
+                .map(|(file_path, file_id)| async move {
+                    let index_file = self.read_index_file(&file_path, file_id).await?;
+                    Ok::<_, MapacheError>(Index::from_index_file(index_file, file_id))
+                })
+                .buffered(parallelism::plan().index_load_concurrency)
+                .try_collect()
+                .await?;
 
-            // `files` is sorted oldest first, so newer additions become more
-            // recent in lazy mode and the existing LRU budget evicts correctly.
             for index in new_indices {
                 self.master_index.add_index(index);
             }
@@ -1762,14 +1765,23 @@ impl Repository {
         let mut num_cold = 0;
         let mut resident_blobs: u64 = 0;
 
-        // Process newest index files first and release each decoded file before
-        // reading the next. Lazy mode therefore keeps only the hot pool plus one
-        // transient decoded index resident in memory.
+        // Process newest index files first and release each decoded file as
+        // soon as it is classified. `buffered` overlaps downloads and decodes
+        // while keeping exact newest-first order for the hot budget and LRU.
+        // Lazy mode therefore keeps only the hot pool plus a small window of
+        // transient decoded indices resident in memory.
         // At least one index is always loaded hot (its own per-index blob limit
         // may exceed a small budget; `enforce_blob_budget` accepts that single
         // oversized index resident).
-        for (loaded_indices, (file_path, file_id)) in files.into_iter().rev().enumerate() {
-            let index_file = self.read_index_file(&file_path, file_id).await?;
+        let mut loaded_stream = stream::iter(files.into_iter().rev().enumerate())
+            .map(|(loaded_indices, (file_path, file_id))| async move {
+                let index_file = self.read_index_file(&file_path, file_id).await?;
+                Ok::<_, MapacheError>((loaded_indices, index_file, file_id))
+            })
+            .buffered(parallelism::plan().index_load_concurrency);
+
+        while let Some(item) = loaded_stream.next().await {
+            let (loaded_indices, index_file, file_id) = item?;
             let index_blobs = index_file
                 .packs
                 .iter()

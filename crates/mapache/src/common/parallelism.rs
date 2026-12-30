@@ -902,6 +902,7 @@ pub struct Plan {
     pub cache_threads: usize,
 
     // Shared layers
+    pub index_load_concurrency: usize,
     pub list_dir_concurrency: usize,
     pub list_all_files_concurrency: usize,
     pub loader_segment_concurrency: usize,
@@ -1257,6 +1258,15 @@ impl Plan {
         ));
 
         // Shared layers.
+        let index_load_concurrency = resolver.resolve(SiteSpec::new(
+            Pipeline::Other,
+            BudgetGroup::Decode,
+            "repo.index-load",
+            1.0,
+            1 << 20,
+            1,
+            16,
+        ));
         let list_dir_concurrency = resolver.resolve(SiteSpec::new(
             Pipeline::Other,
             BudgetGroup::Other,
@@ -1352,6 +1362,7 @@ impl Plan {
             #[cfg(all(feature = "mount", unix))]
             fuse_threads,
             cache_threads,
+            index_load_concurrency,
             list_dir_concurrency,
             list_all_files_concurrency,
             loader_segment_concurrency,

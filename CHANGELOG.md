@@ -15,6 +15,16 @@
   wrapped modal with the controls on the last line.
 - Updated `fuser` to v0.23.0 and dropped the libfuse/macFUSE build
   requirements. FUSE is now a runtime-only prerequisite for mounting.
+- **Faster mount reads**: FUSE and WinFsp directory listings now resume from
+  the last cursor instead of cloning and rescanning the whole directory,
+  symlink directory flags and per-file blob length prefixes are cached, and
+  concurrent cache misses for the same blob or tree are coalesced.
+- **Incremental index reloads**: reloading the master index now reads only new
+  index files when the existing pool is intact, and lazy index lookups amortize
+  recency updates to reduce lock contention.
+- **Cached backend path validation**: LocalFS and SFTP cache validated
+  non-symlink directory prefixes instead of checking every path component on
+  each operation.
 
 ### Fixed
 

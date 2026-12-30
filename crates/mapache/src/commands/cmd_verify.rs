@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -19,12 +20,12 @@ use crate::{
         ContentIdType, ID, config::CommandHooks, error::MapacheError, hooks, parallelism,
         time::DateTime,
     },
-    fs::tree::SerializedNodeStream,
+    fs::tree::Tree,
     repository::{
         lock::LockHandle,
         packer::Packer,
         repo::Repository,
-        snapshot::SnapshotStream,
+        snapshot::{Snapshot, SnapshotStream},
         storage::SecureStorage,
         verify::{verify_metadata_file, verify_pack, verify_snapshot_refs},
     },
@@ -563,19 +564,24 @@ pub async fn run_with_repo(
     let verified_trees = Arc::new(utils::collections::ShardedIdSet::new());
     let verified_blobs = Arc::new(utils::collections::ShardedIdSet::new());
 
+    let mut loaded_snapshots = Vec::new();
     if (!physical_failed_early || !args.fail_early) && !cleanup_handler.is_interrupted() {
-        (logical_failed_early, snapshots_corrupt, num_snapshots_total) =
-            verify_snapshots_logically(
-                repo.clone(),
-                &packs_all,
-                &verified_trees,
-                &verified_blobs,
-                args,
-                json_out,
-                &cleanup_handler,
-                reporter.as_ref(),
-            )
-            .await?;
+        (
+            logical_failed_early,
+            snapshots_corrupt,
+            num_snapshots_total,
+            loaded_snapshots,
+        ) = verify_snapshots_logically(
+            repo.clone(),
+            &packs_all,
+            &verified_trees,
+            &verified_blobs,
+            args,
+            json_out,
+            &cleanup_handler,
+            reporter.as_ref(),
+        )
+        .await?;
     } else if cleanup_handler.is_interrupted() {
         tracing::info!(target: "verify", "Verify interrupted by user");
         return Err(VerifyError::Interrupted);
@@ -597,77 +603,164 @@ pub async fn run_with_repo(
             );
         }
 
-        let snapshot_ids = repo.list_snapshot_ids().await?;
+        // Take a single snapshot of the corrupt set instead of locking it for
+        // every blob in every snapshot.
+        let corrupt_ids: IdSet<ID> = corrupt_blobs.lock().clone();
+        let snapshots_to_analyze = if loaded_snapshots.is_empty() {
+            // The logical phase was skipped; load the snapshots on demand.
+            futures::stream::iter(repo.list_snapshot_ids().await?)
+                .map(|snapshot_id| {
+                    let repo = repo.clone();
+                    async move {
+                        let snapshot = Arc::new(repo.load_snapshot(&snapshot_id, None).await?);
+                        Ok::<_, MapacheError>((snapshot_id, snapshot))
+                    }
+                })
+                .buffered(parallelism::plan().verify_aux_concurrency)
+                .try_collect::<Vec<_>>()
+                .await?
+        } else {
+            loaded_snapshots
+        };
 
-        let traverse_results: Vec<Result<(), MapacheError>> = futures::stream::iter(snapshot_ids)
-            .map(|snapshot_id| {
-                let repo = repo.clone();
-                let corrupt_blobs = corrupt_blobs.clone();
-                let reporter = reporter.clone();
-                async move {
-                    let mut stream = SerializedNodeStream::new(
-                        repo.clone(),
-                        Some(repo.load_snapshot(&snapshot_id, None).await?.tree),
-                        PathBuf::new(),
-                        None,
-                        None,
+        // Walk each (tree, path-prefix) pair once across all snapshots, even
+        // when many snapshots share unchanged subtrees. Affected paths are
+        // recorded so snapshots joining an already-walked tree still get their
+        // own impact report.
+        struct TreeImpact {
+            snapshots: Vec<ID>,
+            affected: Vec<(ID, PathBuf)>,
+        }
+
+        let mut visited: HashMap<(ID, PathBuf), TreeImpact> = HashMap::new();
+        let mut frontier: VecDeque<(ID, PathBuf)> = VecDeque::new();
+        for (snapshot_id, snapshot) in &snapshots_to_analyze {
+            let key = (snapshot.tree, PathBuf::new());
+            if let Some(impact) = visited.get_mut(&key) {
+                if !impact.snapshots.contains(snapshot_id) {
+                    emit_corruption_impact(
+                        &impact.affected,
+                        snapshot_id,
+                        reporter.as_ref(),
+                        json_out,
+                    );
+                    impact.snapshots.push(*snapshot_id);
+                }
+            } else {
+                visited.insert(
+                    key.clone(),
+                    TreeImpact {
+                        snapshots: vec![*snapshot_id],
+                        affected: Vec::new(),
+                    },
+                );
+                frontier.push_back(key);
+            }
+        }
+
+        let mut traversal_errors = Vec::new();
+        while !frontier.is_empty() {
+            if cleanup_handler.is_interrupted() {
+                tracing::info!(target: "verify", "Verify interrupted by user");
+                return Err(VerifyError::Interrupted);
+            }
+
+            let batch: Vec<_> = frontier.drain(..).collect();
+            let mut results = futures::stream::iter(batch)
+                .map(|key| {
+                    let repo = repo.clone();
+                    async move {
+                        Tree::load_from_repo(repo.as_ref(), &key.0)
+                            .await
+                            .map(|tree| (key, tree))
+                    }
+                })
+                .buffer_unordered(parallelism::plan().verify_aux_concurrency);
+
+            while let Some(res) = results.next().await {
+                let (key, tree) = match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        traversal_errors.push(e);
+                        continue;
+                    }
+                };
+                let (snapshot_ids, mut affected) = {
+                    let impact = visited.get_mut(&key).expect("frontier key is in visited");
+                    (
+                        impact.snapshots.clone(),
+                        std::mem::take(&mut impact.affected),
                     )
-                    .await?;
+                };
 
-                    while let Some(res) = stream.next().await {
-                        let (path, sn_node_res) = res?;
-                        let sn_node = sn_node_res?;
-                        let node = sn_node.node;
-                        let blobs = match node.blobs {
-                            Some(b) => b,
-                            None => continue,
-                        };
-
-                        let corrupt_ids = corrupt_blobs.lock();
+                for node in tree.nodes {
+                    let path = key.1.join(&node.name);
+                    if let Some(blobs) = &node.blobs {
                         for blob_id in blobs {
-                            if !corrupt_ids.contains(&blob_id) {
-                                continue;
-                            }
-
-                            reporter.message(
-                                Error,
-                                &format!(
-                                    "Corrupt blob {} affects file \"{}\" in snapshot {}",
-                                    blob_id.to_short_hex(8),
-                                    path.display(),
-                                    snapshot_id.to_short_hex(12)
-                                ),
-                            );
-
-                            if json_out {
-                                emit_blob_corruption_json(&blob_id, &path, &snapshot_id);
+                            if corrupt_ids.contains(blob_id) {
+                                affected.push((*blob_id, path.clone()));
+                                for snapshot_id in &snapshot_ids {
+                                    emit_corruption_impact(
+                                        &[(*blob_id, path.clone())],
+                                        snapshot_id,
+                                        reporter.as_ref(),
+                                        json_out,
+                                    );
+                                }
                             }
                         }
                     }
-                    Ok::<(), MapacheError>(())
+                    if let Some(subtree_id) = node.tree
+                        && !node.is_symlink()
+                    {
+                        let child_key = (subtree_id, path);
+                        if let Some(impact) = visited.get_mut(&child_key) {
+                            for snapshot_id in &snapshot_ids {
+                                if !impact.snapshots.contains(snapshot_id) {
+                                    emit_corruption_impact(
+                                        &impact.affected,
+                                        snapshot_id,
+                                        reporter.as_ref(),
+                                        json_out,
+                                    );
+                                    impact.snapshots.push(*snapshot_id);
+                                }
+                            }
+                        } else {
+                            visited.insert(
+                                child_key.clone(),
+                                TreeImpact {
+                                    snapshots: snapshot_ids.clone(),
+                                    affected: Vec::new(),
+                                },
+                            );
+                            frontier.push_back(child_key);
+                        }
+                    }
                 }
-            })
-            .buffer_unordered(parallelism::plan().verify_aux_concurrency)
-            .collect()
-            .await;
+
+                visited
+                    .get_mut(&key)
+                    .expect("frontier key is in visited")
+                    .affected = affected;
+            }
+        }
 
         // A failed traversal means we could not fully analyze a snapshot's
         // corruption impact; report it instead of silently discarding the result.
-        for res in traverse_results {
-            if let Err(e) = res {
-                tracing::error!(
-                    target: "verify",
-                    "Failed to traverse snapshot for corruption analysis: {e}"
-                );
-                reporter.message(
-                    Error,
-                    &format!("Failed to analyze corruption impact: {e:#}"),
-                );
-                if args.fail_early {
-                    return Err(VerifyError::VerifyFailed(format!(
-                        "failed to analyze corruption impact: {e}"
-                    )));
-                }
+        for e in traversal_errors {
+            tracing::error!(
+                target: "verify",
+                "Failed to traverse snapshot for corruption analysis: {e}"
+            );
+            reporter.message(
+                Error,
+                &format!("Failed to analyze corruption impact: {e:#}"),
+            );
+            if args.fail_early {
+                return Err(VerifyError::VerifyFailed(format!(
+                    "failed to analyze corruption impact: {e}"
+                )));
             }
         }
     }
@@ -797,22 +890,34 @@ async fn verify_metadata_files(
 
     let interrupted_flag = cleanup_handler.interrupted.clone();
 
+    // Overlap metadata I/O and decoding while reporting results on the caller
+    // task so progress and JSON output stay ordered.
+    let mut results = futures::stream::iter(files_to_verify)
+        .map(|(file_type, file_id, file_path)| {
+            let backend = repo.backend();
+            let secure_storage = secure_storage.clone();
+            async move {
+                let res = verify_metadata_file(
+                    backend,
+                    secure_storage,
+                    file_type,
+                    file_id,
+                    file_path.clone(),
+                    repair,
+                )
+                .await;
+                (file_path, res)
+            }
+        })
+        .buffer_unordered(parallelism::plan().verify_aux_concurrency);
+
     let mut processed: u64 = 0;
-    for (file_type, file_id, file_path) in &files_to_verify {
+    while let Some((file_path, result)) = results.next().await {
         if interrupted_flag.load(Ordering::Relaxed) {
             break;
         }
 
-        match verify_metadata_file(
-            repo.backend(),
-            secure_storage.clone(),
-            *file_type,
-            *file_id,
-            file_path.clone(),
-            repair,
-        )
-        .await
-        {
+        match result {
             Ok(file_stats) => {
                 stats
                     .metadata_files_processed
@@ -1242,16 +1347,19 @@ async fn verify_snapshots_logically(
     json_out: bool,
     cleanup_handler: &CleanupHandler,
     reporter: &dyn VerifyReporter,
-) -> Result<(bool, usize, usize), VerifyError> {
+) -> Result<(bool, usize, usize, Vec<(ID, Arc<Snapshot>)>), VerifyError> {
     reporter.message(Heading, "Verifying Snapshot References...");
 
     let snapshots_corrupt = AtomicUsize::new(0);
     let snapshot_stream = SnapshotStream::new(repo.clone()).await?;
-    let mut snapshots: Vec<(ID, DateTime)> = Vec::new();
+    let mut snapshots: Vec<(ID, Arc<Snapshot>, DateTime)> = Vec::new();
     let mut stream = snapshot_stream;
     while let Some(res) = stream.next().await {
         match res {
-            Ok((id, snapshot)) => snapshots.push((id, snapshot.timestamp)),
+            Ok((id, snapshot)) => {
+                let timestamp = snapshot.timestamp.clone();
+                snapshots.push((id, Arc::new(snapshot), timestamp));
+            }
             Err(e) => {
                 reporter.message(Error, &format!("Failed to load snapshot: {e}"));
 
@@ -1272,8 +1380,14 @@ async fn verify_snapshots_logically(
         }
     }
 
-    snapshots.sort_by(|(_, a), (_, b)| a.cmp(b));
+    snapshots.sort_by(|(_, _, a), (_, _, b)| a.cmp(b));
     let num_snapshots_total = snapshots.len();
+    // Reuse the loaded snapshots for the corruption-impact analysis instead of
+    // reading them from the repository a second time.
+    let loaded_snapshots: Vec<(ID, Arc<Snapshot>)> = snapshots
+        .iter()
+        .map(|(id, snapshot, _)| (*id, snapshot.clone()))
+        .collect();
 
     let stop_flag = AtomicBool::new(false);
     let interrupted_flag = cleanup_handler.interrupted.clone();
@@ -1284,7 +1398,7 @@ async fn verify_snapshots_logically(
                 !stop_flag.load(Ordering::Relaxed) && !interrupted_flag.load(Ordering::Relaxed),
             )
         })
-        .map(|(i, (snapshot_id, _))| {
+        .map(|(i, (snapshot_id, snapshot, _))| {
             let repo = repo.clone();
             let packs = packs_all;
             let verified_trees = verified_trees.clone();
@@ -1294,6 +1408,7 @@ async fn verify_snapshots_logically(
                 let res = verify_snapshot_refs(
                     repo.clone(),
                     &snapshot_id,
+                    &snapshot,
                     packs,
                     verified_trees,
                     verified_blobs,
@@ -1346,11 +1461,11 @@ async fn verify_snapshots_logically(
     }
 
     let failed_early = stop_flag.load(Ordering::Relaxed);
-
     Ok((
         failed_early,
         snapshots_corrupt.load(Ordering::Relaxed),
         num_snapshots_total,
+        loaded_snapshots,
     ))
 }
 
@@ -1473,6 +1588,28 @@ fn emit_final_report(summary: &VerifySummary, json_out: bool, reporter: &dyn Ver
         "Verify command completed successfully in {:?}",
         summary.duration
     );
+}
+
+fn emit_corruption_impact(
+    affected: &[(ID, PathBuf)],
+    snapshot_id: &ID,
+    reporter: &dyn VerifyReporter,
+    json_out: bool,
+) {
+    for (blob_id, path) in affected {
+        reporter.message(
+            Error,
+            &format!(
+                "Corrupt blob {} affects file \"{}\" in snapshot {}",
+                blob_id.to_short_hex(8),
+                path.display(),
+                snapshot_id.to_short_hex(12)
+            ),
+        );
+        if json_out {
+            emit_blob_corruption_json(blob_id, path, snapshot_id);
+        }
+    }
 }
 
 fn emit_blob_corruption_json(blob_id: &ID, path: &Path, snapshot_id: &ID) {

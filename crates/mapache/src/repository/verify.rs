@@ -720,12 +720,12 @@ fn batch_verify(
 pub async fn verify_snapshot_refs(
     repo: Arc<Repository>,
     snapshot_id: &ID,
+    snapshot: &Snapshot,
     existing_packs: &IdSet<ID>,
     verified_trees: Arc<ShardedIdSet>,
     verified_blobs: Arc<ShardedIdSet>,
 ) -> Result<usize> {
     tracing::info!(target: "verify", "Verifying references for snapshot {}", snapshot_id.to_short_hex(8));
-    let snapshot = repo.load_snapshot(snapshot_id, None).await?;
     let tree_id = snapshot.tree;
     let index = repo.index();
 

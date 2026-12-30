@@ -506,16 +506,7 @@ async fn verify_pack_streaming(
         .ok_or(MapacheError::Interrupted)?;
 
     // Read the pack footer: last 4 bytes = footer length, preceding = encrypted footer.
-    let footer_len_bytes = backend.read(&handle, -4, 4).await.map_err(|e| {
-        MapacheError::Backend(format!("failed to read pack footer length: {}", e.inner()))
-    })?;
-    let footer_len = u32::from_le_bytes(footer_len_bytes.as_slice().try_into().map_err(
-        |e: std::array::TryFromSliceError| {
-            MapacheError::Format(format!("invalid footer length bytes: {}", e))
-        },
-    )?) as usize;
-    let footer_raw = backend
-        .read(&handle, -(4 + footer_len as isize), 4 + footer_len)
+    let footer_raw = Packer::read_pack_footer_tail(backend.as_ref(), &handle)
         .await
         .map_err(|e| MapacheError::Backend(format!("failed to read pack footer: {}", e.inner())))?;
 

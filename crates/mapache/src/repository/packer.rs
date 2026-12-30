@@ -377,10 +377,39 @@ impl Packer {
         pack_footer
     }
 
+    /// Reads the encrypted pack footer and its trailing length in one range
+    /// request for typical footers, falling back to a second read only when
+    /// the footer exceeds the tail window.
+    pub async fn read_pack_footer_tail(
+        backend: &dyn StorageBackend,
+        handle: &Handle<'_>,
+    ) -> Result<Vec<u8>> {
+        const FOOTER_WINDOW: usize = 64 * 1024;
+
+        let tail = backend
+            .read(handle, -(FOOTER_WINDOW as isize), FOOTER_WINDOW)
+            .await?;
+        if tail.len() < 4 {
+            return Err(MapacheError::Format("pack footer too short".to_string()));
+        }
+        let footer_length_bytes: [u8; 4] =
+            tail[tail.len() - 4..]
+                .try_into()
+                .map_err(|e: std::array::TryFromSliceError| {
+                    MapacheError::Format(format!("invalid footer length bytes: {e}"))
+                })?;
+        let needed = (u32::from_le_bytes(footer_length_bytes) as usize).saturating_add(4);
+        if needed <= tail.len() {
+            return Ok(tail);
+        }
+
+        let offset = isize::try_from(needed).map_err(|_| {
+            MapacheError::Format("pack footer length exceeds supported range".to_string())
+        })?;
+        backend.read(handle, -offset, needed).await
+    }
+
     /// Locates and parses the footer of a pack file from the backend.
-    ///
-    /// This function performs two reads: one for the trailing 4-byte length
-    /// and a second to retrieve the encrypted footer data.
     pub async fn parse_pack_footer(
         repo: &Repository,
         backend: &dyn StorageBackend,
@@ -391,23 +420,7 @@ impl Packer {
 
         // We don't know a priori if this pack contains metadata, so we cannot use a StorageHint.
         let handle = Handle::new(&pack_path);
-        let footer_length_bytes: [u8; 4] = backend
-            .read(&handle, -4, 4)
-            .await?
-            .as_slice()
-            .try_into()
-            .map_err(|e: std::array::TryFromSliceError| {
-                MapacheError::Format(format!("invalid footer length bytes: {e}"))
-            })?;
-        let encoded_footer_length = u32::from_le_bytes(footer_length_bytes) as usize;
-
-        let footer_data = backend
-            .read(
-                &handle,
-                -(4 + encoded_footer_length as isize),
-                4 + encoded_footer_length,
-            )
-            .await?;
+        let footer_data = Self::read_pack_footer_tail(backend, &handle).await?;
 
         Self::parse_footer(secure_storage, &footer_data)
     }

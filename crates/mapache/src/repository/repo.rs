@@ -1330,6 +1330,27 @@ impl Repository {
             return Err(MapacheError::Format("prefix cannot be empty".to_string()));
         }
 
+        // Repository file names are lowercase hex, so a full lowercase ID can
+        // be resolved directly without listing the whole directory (including
+        // all 256 pack fanout folders).
+        if prefix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && let Ok(id) = ID::from_hex(prefix)
+        {
+            let path = self.get_path(file_type, &id);
+            let candidate = match extension {
+                Some(ext) => path.with_extension(ext),
+                None => path,
+            };
+            if self.backend.path_exists(&candidate).await {
+                return Ok((id, candidate));
+            }
+            return Err(MapacheError::NotFound(format!(
+                "file type {file_type} with prefix {prefix} doesn't exist"
+            )));
+        }
+
         let type_files = self.list_files_with_extension(file_type, extension).await?;
         let mut matches = Vec::new();
 

@@ -1832,10 +1832,33 @@ impl MasterIndex {
     }
 
     pub async fn search_prefix(&self, prefix: &str) -> Result<Option<ID>> {
-        let mut matched = Vec::new();
+        let hex = prefix.as_bytes();
+        if hex.len() > 2 * common::ID_LENGTH || !hex.iter().all(u8::is_ascii_hexdigit) {
+            return Ok(None);
+        }
 
+        let decode_nibble = |b: u8| -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                _ => b.to_ascii_lowercase() - b'a' + 10,
+            }
+        };
+        let full_bytes = hex.len() / 2;
+        let odd_nibble = hex.len() % 2 == 1;
+        let mut prefix_bytes = [0u8; common::ID_LENGTH];
+        for (i, pair) in hex[..full_bytes * 2].as_chunks::<2>().0.iter().enumerate() {
+            prefix_bytes[i] = (decode_nibble(pair[0]) << 4) | decode_nibble(pair[1]);
+        }
+        if odd_nibble {
+            prefix_bytes[full_bytes] = decode_nibble(hex[full_bytes * 2]) << 4;
+        }
+
+        let mut matched = Vec::new();
         self.for_each_id(|id, _| {
-            if id.to_hex().starts_with(prefix) {
+            let id_bytes = id.as_bytes();
+            if id_bytes[..full_bytes] == prefix_bytes[..full_bytes]
+                && (!odd_nibble || (id_bytes[full_bytes] >> 4) == (prefix_bytes[full_bytes] >> 4))
+            {
                 matched.push(*id);
             }
         })
@@ -2018,6 +2041,36 @@ mod tests {
         repository::repo::{Auth, THIS_REPOSITORY_VERSION},
     };
     use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn search_prefix_matches_even_and_odd_nibbles() {
+        let master = MasterIndex::new(IndexMode::Eager);
+        let blob_id = ID::from_bytes([0xab; common::ID_LENGTH]);
+        let mut index = Index::new();
+        index.add_pack(
+            &ID::from_bytes([0x11; common::ID_LENGTH]),
+            [PackedBlobDescriptor {
+                id: blob_id,
+                blob_type: BlobType::Data,
+                compressed: false,
+                offset: 0,
+                length: 10,
+                raw_length: 10,
+            }],
+        );
+        master.add_index(index);
+
+        let hex = blob_id.to_hex();
+        for len in [1, 2, 3, hex.len()] {
+            assert_eq!(
+                master.search_prefix(&hex[..len]).await.unwrap(),
+                Some(blob_id),
+                "prefix length {len}"
+            );
+        }
+        assert_eq!(master.search_prefix("ac").await.unwrap(), None);
+        assert_eq!(master.search_prefix("zz").await.unwrap(), None);
+    }
 
     #[test]
     fn test_index_rejects_huge_claimed_blob_count_without_allocating() {

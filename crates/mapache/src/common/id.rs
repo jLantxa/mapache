@@ -39,6 +39,11 @@ impl ID {
         }
     }
 
+    /// Returns the raw bytes of the ID.
+    pub fn as_bytes(&self) -> &Hash256 {
+        &self.0
+    }
+
     /// Converts the ID to a hex String.
     pub fn to_hex(&self) -> String {
         utils::bytes_to_hex(&self.0)

@@ -880,15 +880,20 @@ mod tests {
             "opening a subtree must not block the event loop"
         );
 
-        // Poll (bounded) until the background load lands.
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-            screen.poll_loads();
-            if !screen.loading {
-                break;
+        // Poll until the background load lands. Sleeping between polls lets
+        // the runtime park so a blocking-pool parse can be scheduled even when
+        // the runner is busy; a tight yield loop can exhaust its budget first.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                screen.poll_loads();
+                if !screen.loading {
+                    break;
+                }
             }
-        }
-        assert!(!screen.loading, "subtree load never completed");
+        })
+        .await
+        .expect("subtree load never completed");
         assert_eq!(screen.current_tree.nodes.len(), 1);
         assert_eq!(screen.current_tree.nodes[0].name, "file.txt");
         assert_eq!(screen.current_path, PathBuf::from("/subdir"));

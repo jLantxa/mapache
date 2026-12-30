@@ -904,6 +904,7 @@ pub struct Plan {
     // Shared layers
     pub index_load_concurrency: usize,
     pub snapshot_load_concurrency: usize,
+    pub tree_stream_prefetch: usize,
     pub list_dir_concurrency: usize,
     pub list_all_files_concurrency: usize,
     pub loader_segment_concurrency: usize,
@@ -1277,6 +1278,15 @@ impl Plan {
             1,
             16,
         ));
+        let tree_stream_prefetch = resolver.resolve(SiteSpec::new(
+            Pipeline::Other,
+            BudgetGroup::Decode,
+            "repo.tree-stream",
+            1.0,
+            64 << 10,
+            1,
+            8,
+        ));
         let list_dir_concurrency = resolver.resolve(SiteSpec::new(
             Pipeline::Other,
             BudgetGroup::Other,
@@ -1374,6 +1384,7 @@ impl Plan {
             cache_threads,
             index_load_concurrency,
             snapshot_load_concurrency,
+            tree_stream_prefetch,
             list_dir_concurrency,
             list_all_files_concurrency,
             loader_segment_concurrency,

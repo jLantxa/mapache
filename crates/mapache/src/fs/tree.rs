@@ -13,12 +13,15 @@ use std::{
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    sync::{Semaphore, oneshot},
+};
 
 use crate::{
     backend::WriteContents,
     common::error::{MapacheError, Result},
-    common::{BlobType, ID, SaveID, traits::BlobSaver},
+    common::{BlobType, ID, SaveID, parallelism, traits::BlobSaver},
     fs::{
         calculate_lcp,
         filesystem::fill_device_id,
@@ -120,10 +123,16 @@ impl Tree {
 
     pub async fn load_from_repo(repo: &Repository, root_id: &ID) -> Result<Tree> {
         let tree_object = repo.load_blob(root_id).await?;
-        let tree: Tree = serde_json::from_slice(&tree_object).map_err(|e| {
-            MapacheError::Format(format!("failed to deserialize tree with ID {root_id}: {e}"))
-        })?;
-        Ok(tree)
+        let id = *root_id;
+        // Tree JSON parsing can be expensive for large directories; keep it off
+        // the async worker (and UI) thread.
+        tokio::task::spawn_blocking(move || {
+            serde_json::from_slice(&tree_object).map_err(|e| {
+                MapacheError::Format(format!("failed to deserialize tree with ID {id}: {e}"))
+            })
+        })
+        .await
+        .map_err(|e| MapacheError::Internal(format!("tree deserialization panicked: {e}")))?
     }
 }
 
@@ -639,6 +648,46 @@ fn join_serialized_path(parent: &Path, name: &str, mode: SerializedPathMode) -> 
     parent.join(name)
 }
 
+type PrefetchedTree = Option<oneshot::Receiver<Result<Tree>>>;
+type SerializedNodeEntry = (Arc<PathBuf>, Node, PrefetchedTree);
+type SerializedTreeEntry = (Arc<PathBuf>, ID, PrefetchedTree);
+
+/// Starts a bounded subtree prefetch. Returns `None` when all prefetch slots
+/// are busy, in which case the caller loads the tree on demand instead.
+fn try_spawn_tree_load(
+    repo: &Arc<Repository>,
+    tree_id: ID,
+    prefetch: &Arc<Semaphore>,
+) -> Option<oneshot::Receiver<Result<Tree>>> {
+    let permit = prefetch.clone().try_acquire_owned().ok()?;
+    let (tx, rx) = oneshot::channel();
+    let repo = repo.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = tx.send(Tree::load_from_repo(&repo, &tree_id).await);
+    });
+    Some(rx)
+}
+
+async fn resolve_tree_load(
+    repo: &Arc<Repository>,
+    tree_id: ID,
+    prefetch: &Arc<Semaphore>,
+    pending: Option<oneshot::Receiver<Result<Tree>>>,
+) -> Result<Tree> {
+    match pending {
+        Some(rx) => rx
+            .await
+            .map_err(|e| MapacheError::Internal(format!("tree load task failed: {e}")))?,
+        None => {
+            let _permit = prefetch.clone().acquire_owned().await.map_err(|e| {
+                MapacheError::Internal(format!("tree prefetch semaphore closed: {e}"))
+            })?;
+            Tree::load_from_repo(repo, &tree_id).await
+        }
+    }
+}
+
 /// A depth‑first pre‑order stream of serialized nodes from the repository.
 pub struct SerializedNodeStream {
     inner: Pin<Box<dyn Stream<Item = Result<StreamNodeInfo>> + Send>>,
@@ -646,10 +695,12 @@ pub struct SerializedNodeStream {
 
 struct SerializedNodeState {
     repo: Arc<Repository>,
-    /// Stack stores (shared_parent_path, Node) to avoid duplicating parent PathBufs.
-    stack: Vec<(Arc<PathBuf>, Node)>,
+    /// Stack stores (shared_parent_path, Node, pending subtree load) to avoid
+    /// duplicating parent PathBufs and to overlap subtree I/O with emission.
+    stack: Vec<SerializedNodeEntry>,
     filter: Arc<PathFilter>,
     path_mode: SerializedPathMode,
+    prefetch: Arc<Semaphore>,
 }
 
 impl SerializedNodeStream {
@@ -682,7 +733,8 @@ impl SerializedNodeStream {
         path_mode: SerializedPathMode,
     ) -> Result<Self> {
         let filter = Arc::new(PathFilter::new(include, exclude));
-        let mut stack: Vec<(Arc<PathBuf>, Node)> = Vec::new();
+        let prefetch = Arc::new(Semaphore::new(parallelism::plan().tree_stream_prefetch));
+        let mut stack: Vec<SerializedNodeEntry> = Vec::new();
 
         if let Some(id) = root_id {
             let tree = Tree::load_from_repo(&repo, &id)
@@ -691,8 +743,13 @@ impl SerializedNodeStream {
 
             let parent = Arc::new(base_path);
             for node in tree.nodes.into_iter().rev() {
-                if filter.allow(&join_serialized_path(&parent, &node.name, path_mode)) {
-                    stack.push((parent.clone(), node));
+                let path = join_serialized_path(&parent, &node.name, path_mode);
+                if filter.allow(&path) {
+                    let pending = node
+                        .tree
+                        .filter(|_| !node.is_symlink())
+                        .and_then(|tree_id| try_spawn_tree_load(&repo, tree_id, &prefetch));
+                    stack.push((parent.clone(), node, pending));
                 }
             }
         }
@@ -702,6 +759,7 @@ impl SerializedNodeStream {
             stack,
             filter,
             path_mode,
+            prefetch,
         };
 
         Ok(Self {
@@ -713,7 +771,7 @@ impl SerializedNodeStream {
         state: SerializedNodeState,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamNodeInfo>> + Send>> {
         stream::try_unfold(state, |mut state| async move {
-            while let Some((parent, node)) = state.stack.pop() {
+            while let Some((parent, node, pending)) = state.stack.pop() {
                 let path = join_serialized_path(&parent, &node.name, state.path_mode);
                 if !state.filter.allow(&path) {
                     continue;
@@ -723,15 +781,25 @@ impl SerializedNodeStream {
                 // A symlink node is a leaf: its stored subtree (if any) must not
                 // be re-emitted, otherwise restore would write through the
                 // restored symlink and potentially escape the target root.
-                if let Some(subtree_id) = &node.tree
+                if let Some(subtree_id) = node.tree
                     && !node.is_symlink()
                 {
-                    let subtree = Tree::load_from_repo(&state.repo, subtree_id).await?;
+                    let subtree =
+                        resolve_tree_load(&state.repo, subtree_id, &state.prefetch, pending)
+                            .await?;
 
                     let shared_parent = Arc::new(path.clone());
                     for subnode in subtree.nodes.into_iter().rev() {
                         if state.filter.allow(&shared_parent.join(&subnode.name)) {
-                            state.stack.push((shared_parent.clone(), subnode));
+                            let child_pending = subnode
+                                .tree
+                                .filter(|_| !subnode.is_symlink())
+                                .and_then(|tree_id| {
+                                    try_spawn_tree_load(&state.repo, tree_id, &state.prefetch)
+                                });
+                            state
+                                .stack
+                                .push((shared_parent.clone(), subnode, child_pending));
                             num_children += 1;
                         }
                     }
@@ -988,8 +1056,9 @@ pub async fn create_diff_stream(
 /// The internal state of the serialized tree stream.
 struct SerializedTreeState {
     repo: Arc<Repository>,
-    stack: Vec<(Arc<PathBuf>, ID)>,
+    stack: Vec<SerializedTreeEntry>,
     filter: Arc<PathFilter>,
+    prefetch: Arc<Semaphore>,
 }
 
 type SerializedTreeStreamInner = Pin<Box<dyn Stream<Item = Result<(PathBuf, Tree)>> + Send>>;
@@ -1009,12 +1078,16 @@ impl SerializedTreeStream {
         exclude: Option<Vec<PathBuf>>,
     ) -> Result<Self> {
         let filter = Arc::new(PathFilter::new(include, exclude));
-        let stack = vec![(Arc::new(base_path), *root_id)];
+        let prefetch = Arc::new(Semaphore::new(parallelism::plan().tree_stream_prefetch));
+        let root_path = Arc::new(base_path);
+        let pending = try_spawn_tree_load(&repo, *root_id, &prefetch);
+        let stack = vec![(root_path, *root_id, pending)];
 
         let state = SerializedTreeState {
             repo,
             stack,
             filter,
+            prefetch,
         };
 
         Ok(Self {
@@ -1024,17 +1097,19 @@ impl SerializedTreeStream {
 
     fn make_inner_stream(state: SerializedTreeState) -> SerializedTreeStreamInner {
         stream::try_unfold(state, |mut state| async move {
-            while let Some((current_path, tree_id)) = state.stack.pop() {
+            while let Some((current_path, tree_id, pending)) = state.stack.pop() {
                 // Skip if filter doesn't allow this branch
                 if !state.filter.allow(&current_path) {
                     continue;
                 }
 
-                // Load the tree from the repository
-                let tree = Tree::load_from_repo(&state.repo, &tree_id).await?;
+                // Load (or await the prefetched) tree from the repository.
+                let tree =
+                    resolve_tree_load(&state.repo, tree_id, &state.prefetch, pending).await?;
 
-                // Push children (dirs only) to the stack in reverse order
-                // This ensures lexicographical pre-order traversal
+                // Push children (dirs only) to the stack in reverse order,
+                // starting their prefetch if a slot is available. This ensures
+                // lexicographical pre-order traversal.
                 let shared_parent = Arc::new((*current_path).clone());
                 for node in tree.nodes.iter().rev() {
                     if node.is_dir()
@@ -1043,7 +1118,11 @@ impl SerializedTreeStream {
                         let child_path = shared_parent.join(&node.name);
 
                         if state.filter.allow(&child_path) {
-                            state.stack.push((Arc::new(child_path), *subtree_id));
+                            let child_pending =
+                                try_spawn_tree_load(&state.repo, *subtree_id, &state.prefetch);
+                            state
+                                .stack
+                                .push((Arc::new(child_path), *subtree_id, child_pending));
                         }
                     }
                 }

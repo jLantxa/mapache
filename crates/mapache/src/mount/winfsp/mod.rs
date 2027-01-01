@@ -71,18 +71,22 @@ fn load_installed_winfsp() -> winfsp::Result<()> {
     } else {
         return Err(FspError::WIN32(ERROR_NOT_SUPPORTED));
     };
+
     let value_name: Vec<u16> = "InstallDir"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+
     let mut last_error = 2; // ERROR_FILE_NOT_FOUND
 
     for subkey in ["SOFTWARE\\WOW6432Node\\WinFsp", "SOFTWARE\\WinFsp"] {
         let subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+
+        // Query the registry value size.
         let mut size = 0u32;
-        // SAFETY: the registry path and value name are null-terminated UTF-16;
-        // the null data pointer requests the required buffer size.
         let status = unsafe {
+            // SAFETY: registry path/value are null-terminated UTF-16; null data
+            // pointer requests the required buffer size.
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
                 subkey.as_ptr(),
@@ -101,10 +105,10 @@ fn load_installed_winfsp() -> winfsp::Result<()> {
             continue;
         }
 
+        // Read the install directory.
         let mut install_dir = vec![0u16; size as usize / 2];
-        // SAFETY: install_dir has the size reported by the successful query,
-        // and the registry inputs remain valid.
         let status = unsafe {
+            // SAFETY: install_dir has the reported size and all inputs remain valid.
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
                 subkey.as_ptr(),
@@ -124,23 +128,30 @@ fn load_installed_winfsp() -> winfsp::Result<()> {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(install_dir.len());
+
         let mut dll_path = PathBuf::from(std::ffi::OsString::from_wide(&install_dir[..end]));
         dll_path.push("bin");
         dll_path.push(dll_name);
+
         let dll_path: Vec<u16> = dll_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
 
-        // Keep the installed DLL loaded for the process lifetime. The later
-        // winfsp_init call uses the DLL's basename and reuses this module.
-        // SAFETY: dll_path is a valid, null-terminated path.
-        if !unsafe { LoadLibraryW(dll_path.as_ptr()) }.is_null() {
+        // Keep the DLL loaded for the process lifetime; winfsp_init reuses it.
+        let module = unsafe {
+            // SAFETY: dll_path is a valid, null-terminated UTF-16 path.
+            LoadLibraryW(dll_path.as_ptr())
+        };
+        if !module.is_null() {
             return Ok(());
         }
-        // SAFETY: LoadLibraryW just failed, so GetLastError reports its error.
-        last_error = unsafe { GetLastError() };
+
+        last_error = unsafe {
+            // SAFETY: LoadLibraryW just failed, so GetLastError reports its error.
+            GetLastError()
+        };
     }
 
     Err(FspError::WIN32(last_error))
@@ -154,11 +165,13 @@ fn read_only_security_descriptor() -> winfsp::Result<Vec<u8>> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let mut size = 0u32;
-    // SAFETY: `sddl` is a valid null-terminated UTF-16 string; outputs are
-    // checked before being dereferenced.
+
     let ok = unsafe {
+        // SAFETY: sddl is a valid null-terminated UTF-16 string; output pointers
+        // are writable and checked before use.
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
             SDDL_REVISION_1,
@@ -167,17 +180,29 @@ fn read_only_security_descriptor() -> winfsp::Result<Vec<u8>> {
         )
     };
     if ok == 0 || descriptor.is_null() {
-        // SAFETY: GetLastError is safe to call immediately after the failed FFI call.
-        return Err(FspError::WIN32(unsafe { GetLastError() }));
+        return Err(FspError::WIN32(unsafe {
+            // SAFETY: called immediately after the failed Win32 call.
+            GetLastError()
+        }));
     }
-    // SAFETY: descriptor is non-null and was successfully allocated by Advapi32.
-    let len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
-    // SAFETY: len comes from GetSecurityDescriptorLength and the descriptor remains valid.
-    let bytes = unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), len) }.to_vec();
-    // SAFETY: `descriptor` was allocated by Advapi32 for LocalFree.
+
+    // Copy the descriptor bytes, then free the Win32 allocation.
+    let len = unsafe {
+        // SAFETY: descriptor is non-null and allocated by Advapi32.
+        GetSecurityDescriptorLength(descriptor) as usize
+    };
+
+    let bytes = unsafe {
+        // SAFETY: descriptor points to `len` readable bytes.
+        std::slice::from_raw_parts(descriptor.cast::<u8>(), len)
+    }
+    .to_vec();
+
     unsafe {
+        // SAFETY: descriptor was allocated by Advapi32 and is no longer used.
         let _ = LocalFree(descriptor);
     }
+
     Ok(bytes)
 }
 
@@ -265,6 +290,9 @@ impl<L: BlobLoader + ?Sized> WinFspContext<L> {
         if attr.kind != FileKind::Symlink {
             return Ok(false);
         }
+        // Resolve the target kind without blocking WinFsp on async work unless a
+        // lazy tree must be loaded (symlinks inside snapshot contents). Mount-
+        // generated symlinks (ids/latest, by_date/*) resolve from in-memory nodes.
         self.core
             .rt_handle()
             .block_on(self.core.symlink_target_is_directory(attr.ino))
@@ -318,6 +346,7 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
 
         let attributes = file_attributes(&attr, self.symlink_is_directory(&attr)?);
         let size = self.security_descriptor.len() as u64;
+
         if let Some(buffer) = security_descriptor {
             if (buffer.len() as u64) < size {
                 return Ok(FileSecurity {
@@ -326,9 +355,9 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
                     attributes,
                 });
             }
-            // SAFETY: the caller provided a buffer large enough for the
-            // self-relative security descriptor, and neither slice overlaps.
+
             unsafe {
+                // SAFETY: caller provided a large-enough buffer and the slices do not overlap.
                 std::ptr::copy_nonoverlapping(
                     self.security_descriptor.as_ptr(),
                     buffer.as_mut_ptr().cast::<u8>(),
@@ -406,13 +435,16 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
         tracing::debug!(target: "winfsp", "READDIR path={}", context.path);
+
         let Some(dir_ino) = self.resolve_path(&context.path)? else {
             return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND));
         };
+
         self.core
             .rt_handle()
             .block_on(self.core.ensure_loaded(dir_ino))
             .map_err(|e| map_core_error(&e))?;
+
         let parent_attr = self
             .core
             .get_node(dir_ino)
@@ -425,17 +457,19 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
         if !is_root {
             let emit_dot = marker.is_none();
             let emit_dotdot = marker.is_none() || marker.is_current();
-            if emit_dot
-                && let Some(attr) = self.core.get_attr(dir_ino)
-                && !reparse::append_dir_entry(buffer, &mut cursor, &self.file_info(&attr)?, ".")?
-            {
-                return Ok(cursor);
+
+            if emit_dot && let Some(attr) = self.core.get_attr(dir_ino) {
+                let info = self.file_info(&attr)?;
+                if !reparse::append_dir_entry(buffer, &mut cursor, &info, ".")? {
+                    return Ok(cursor);
+                }
             }
-            if emit_dotdot
-                && let Some(attr) = parent_attr
-                && !reparse::append_dir_entry(buffer, &mut cursor, &self.file_info(&attr)?, "..")?
-            {
-                return Ok(cursor);
+
+            if emit_dotdot && let Some(attr) = parent_attr {
+                let info = self.file_info(&attr)?;
+                if !reparse::append_dir_entry(buffer, &mut cursor, &info, "..")? {
+                    return Ok(cursor);
+                }
             }
         }
 
@@ -444,23 +478,20 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
             .filter(|m| !matches!(m.to_string_lossy().as_str(), "." | ".."))
             .map(|m| m.to_string_lossy());
 
-        let mut append_error = None;
+        // Collect names/attrs under the stash lock, then resolve file info
+        // outside it to avoid holding the lock across blocking WinFsp work.
+        let mut entries = Vec::new();
         self.core
             .visit_children_after(dir_ino, marker_name.as_deref(), |attr, name| {
-                match self
-                    .file_info(&attr)
-                    .and_then(|info| reparse::append_dir_entry(buffer, &mut cursor, &info, name))
-                {
-                    Ok(true) => false,
-                    Ok(false) => true,
-                    Err(error) => {
-                        append_error = Some(error);
-                        true
-                    }
-                }
+                entries.push((attr, name.to_string()));
+                false
             });
-        if let Some(error) = append_error {
-            return Err(error);
+
+        for (attr, name) in entries {
+            let info = self.file_info(&attr)?;
+            if !reparse::append_dir_entry(buffer, &mut cursor, &info, &name)? {
+                break;
+            }
         }
 
         reparse::finalize_dir_buffer(buffer, &mut cursor);

@@ -188,20 +188,83 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
         self.stash.read().read_link(ino)
     }
 
+    /// Synchronously resolves a symlink target to the target node kind.
+    /// Returns `None` when resolution needs loading an unloaded lazy directory
+    /// or when the target cannot be resolved from in-memory state.
     #[cfg(any(windows, test))]
-    pub(crate) async fn symlink_target_is_directory(&self, ino: Ino) -> Result<bool> {
-        let Some(target) = self.read_link(ino) else {
-            return Ok(false);
-        };
-        let Some(target_ino) = self
-            .resolve_symlink_target_inode(ino, &target, true)
-            .await?
-        else {
-            return Ok(false);
-        };
-        Ok(self.get_node(target_ino).is_some_and(|node| {
-            matches!(node.kind, NodeKind::Dir { .. } | NodeKind::LazyDir { .. })
-        }))
+    fn symlink_target_kind_sync(&self, ino: Ino, target: &str) -> Option<FileKind> {
+        let (root, mut current, components, _) = self.symlink_target_components(ino, target)?;
+        let mut followed_links = 0usize;
+        let mut pending: VecDeque<String> = components;
+        while let Some(component) = pending.pop_front() {
+            match component.as_str() {
+                "." => {}
+                ".." => {
+                    let (parent, is_dir) = {
+                        let stash = self.stash.read();
+                        let node = stash.get_node(current)?;
+                        (
+                            node.parent,
+                            matches!(node.kind, NodeKind::Dir { .. } | NodeKind::LazyDir { .. }),
+                        )
+                    };
+
+                    if current == root || !is_dir {
+                        return None;
+                    }
+                    current = parent;
+                }
+                _ => {
+                    let (child_kind, child_ino, child_target, child_is_lazy) = {
+                        let stash = self.stash.read();
+                        let node = stash.get_node(current)?;
+                        match &node.kind {
+                            NodeKind::Dir { .. } => {}
+                            // Needs async load; let the caller fall back.
+                            NodeKind::LazyDir { .. } => return None,
+                            _ => return None,
+                        }
+                        let child = stash.get_attr_by_name(current, &component)?;
+                        let child_node = stash.get_node(child.ino)?;
+                        let (child_target, child_is_lazy) = match &child_node.kind {
+                            NodeKind::Symlink { target } => (Some(target.clone()), false),
+                            NodeKind::LazyDir { .. } => (None, true),
+                            _ => (None, false),
+                        };
+                        (child.kind, child.ino, child_target, child_is_lazy)
+                    };
+
+                    let is_final = pending.is_empty();
+                    if child_kind == FileKind::Symlink {
+                        followed_links += 1;
+                        if followed_links > 40 {
+                            return None;
+                        }
+                        let target = child_target?;
+                        let (link_root, start, mut target_components, _) =
+                            self.symlink_target_components(child_ino, &target)?;
+                        if link_root != root {
+                            return None;
+                        }
+                        target_components.append(&mut pending);
+                        pending = target_components;
+                        current = start;
+                        continue;
+                    }
+
+                    if !is_final {
+                        if child_is_lazy {
+                            return None;
+                        }
+                        if child_kind != FileKind::Directory {
+                            return None;
+                        }
+                    }
+                    current = child_ino;
+                }
+            }
+        }
+        self.stash.read().get_attr(current).map(|a| a.kind)
     }
 
     #[cfg(any(unix, windows, test))]
@@ -242,6 +305,35 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
         }
     }
 
+    /// Resolves a symlink target and reports whether it points to a directory.
+    ///
+    /// This first tries a synchronous walk over already-loaded nodes, which
+    /// covers mount-generated symlinks (`ids/latest`, `by_date/*`) without
+    /// blocking on async tree loads. It falls back to the async walker only when
+    /// the target crosses an unloaded lazy directory (symlinks inside snapshots).
+    #[cfg(any(windows, test))]
+    pub(crate) async fn symlink_target_is_directory(&self, ino: Ino) -> Result<bool> {
+        let Some(target) = self.read_link(ino) else {
+            return Ok(false);
+        };
+        if let Some(kind) = self.symlink_target_kind_sync(ino, &target) {
+            return Ok(matches!(kind, FileKind::Directory));
+        }
+        let Some((root, start, components, _)) = self.symlink_target_components(ino, &target)
+        else {
+            return Ok(false);
+        };
+        let Some(target_ino) = self
+            .walk_snapshot_path(root, start, components, true)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(self.get_node(target_ino).is_some_and(|node| {
+            matches!(node.kind, NodeKind::Dir { .. } | NodeKind::LazyDir { .. })
+        }))
+    }
+
     #[cfg(any(unix, windows, test))]
     fn symlink_target_components(
         &self,
@@ -269,20 +361,6 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
             )
         };
         Some((root, start, components.into(), parent_components))
-    }
-
-    #[cfg(any(windows, test))]
-    async fn resolve_symlink_target_inode(
-        &self,
-        ino: Ino,
-        target: &str,
-        follow_final: bool,
-    ) -> Result<Option<Ino>> {
-        let Some((root, start, components, _)) = self.symlink_target_components(ino, target) else {
-            return Ok(None);
-        };
-        self.walk_snapshot_path(root, start, components, follow_final)
-            .await
     }
 
     #[cfg(any(unix, windows, test))]

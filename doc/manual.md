@@ -99,13 +99,14 @@ cargo install mapache --version x.y.z
 ```
 
 > **Mounting prerequisites:** Linux needs the `fuse3` package at runtime;
-> macOS needs macFUSE (`brew install --cask macfuse`); Windows needs the WinFsp
-> driver and runtime DLL (`winget install WinFsp.WinFsp` or
-> <https://winfsp.dev/rel/>). Mapache loads the DLL only when the `mount`
-> command is invoked. Building needs neither FUSE headers nor the WinFsp SDK. To
-> install without mount, use `cargo install mapache --no-default-features`.
-> Pre-built binaries include `mount` and require the platform driver only
-> when mounting.
+> macOS 27+ needs macFUSE 5.5+ (`brew install --cask macfuse`, FSKit backend);
+> Windows needs the WinFsp driver and runtime DLL (`winget install
+> WinFsp.WinFsp` or <https://winfsp.dev/rel/>). Mapache loads the DLL only when
+> the `mount` command is invoked. Building needs neither FUSE headers nor the
+> WinFsp SDK. To install without mount, use `cargo install mapache
+> --no-default-features`. Pre-built binaries include `mount` and require the
+> platform driver only when mounting; on macOS 26 and earlier all other
+> commands work, but `mount` fails with an unsupported error.
 >
 > FUSE and WinFsp resolve symlinks only to entries present in the linked
 > snapshot.
@@ -134,11 +135,10 @@ make release-static
 ### Feature Flags
 
 - `mount` (default) — Filesystem mounting: FUSE on Unix and WinFsp on Windows.
-  At runtime, Linux needs the `fuse3` package (`fusermount`), macOS needs
-  macFUSE (`brew install --cask macfuse`), and Windows needs the WinFsp driver
-  and runtime DLL. The DLL is loaded only for the `mount` command; building
-  needs neither FUSE headers nor the WinFsp SDK. Official Android builds
-  disable `mount`.
+  At runtime, Linux needs the `fuse3` package (`fusermount`), macOS 27+ needs
+  macFUSE 5.5+ (FSKit), and Windows needs the WinFsp driver and runtime DLL.
+  The DLL is loaded only for the `mount` command; building needs neither FUSE
+  headers nor the WinFsp SDK. Official Android builds disable `mount`.
 
 To build without mount support:
 
@@ -1720,6 +1720,13 @@ it must **not** already exist, its parent directory must already exist, and
 mapache mount C:\mnt\backup -r <URL> -c
 mapache mount C:\mnt\backup -r <URL> --metadata-only -c
 ```
+
+#### macOS (FUSE / FSKit)
+
+`mount` requires macOS 27 or later with macFUSE 5.5+ installed
+(`brew install --cask macfuse`) and its FSKit file system extensions enabled
+in System Settings. On earlier macOS versions all other commands work, but
+`mount` fails with an unsupported error.
 
 ### Mount a Bundle
 

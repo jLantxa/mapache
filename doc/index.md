@@ -39,7 +39,8 @@ mapache restore --target /tmp/restore -r /path/to/repo
 - **Bundles** — Self-contained encrypted `.mapache` files for transfer or cold storage.
 - **Filesystem mounts** — Browse snapshots and bundles through FUSE on Unix
   or WinFsp on Windows. Mounting requires the platform driver at runtime;
-  ordinary commands do not.
+  ordinary commands do not. On macOS, `mount` requires macOS 27+ with macFUSE
+  5.5+ (FSKit).
 - **Retention policies** — Hourly, daily, weekly, monthly and yearly rules. Filter by host and tag.
 - **Multi-client** — Non-exclusive locking allows multiple hosts to back up to the same repository.
 - **Portable** — Linux, macOS, Windows and Android. Single self-contained binary for each platform (statically linked on Linux and Windows).

@@ -38,7 +38,7 @@ use windows_sys::Win32::{
 use winfsp::{
     FspError, U16CStr,
     filesystem::{FileInfo, FileSecurity, OpenFileInfo, VolumeInfo},
-    host::{CoarseGuard, FileSystemHost, VolumeParams},
+    host::{FileSystemHost, FineGuard, VolumeParams},
     winfsp_init,
 };
 
@@ -303,24 +303,14 @@ impl<L: BlobLoader + ?Sized> WinFspContext<L> {
         Ok(to_file_info(attr, self.symlink_is_directory(attr)?))
     }
 
-    fn reparse_data_for(&self, path: &str, buffer: &mut [u8]) -> winfsp::Result<u64> {
-        let Some((_, attr)) = self.attr_by_path(path)? else {
-            return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND));
-        };
-        if attr.kind != FileKind::Symlink {
-            return Err(FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT));
-        }
-        let target = self
-            .core
-            .read_link(attr.ino)
-            .ok_or(FspError::NTSTATUS(STATUS_IO_REPARSE_DATA_INVALID))?;
+    fn reparse_data_for(&self, ino: Ino, target: &str, buffer: &mut [u8]) -> winfsp::Result<u64> {
         let relative_target = self
             .core
             .rt_handle()
-            .block_on(self.core.resolve_symlink_target(attr.ino, &target))
+            .block_on(self.core.resolve_symlink_target(ino, target))
             .map_err(|e| map_core_error(&e))?
             .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-        reparse::write_symlink(&relative_target, &target, buffer)
+        reparse::write_symlink(&relative_target, target, buffer)
     }
 }
 
@@ -436,9 +426,7 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
     ) -> winfsp::Result<u32> {
         tracing::debug!(target: "winfsp", "READDIR path={}", context.path);
 
-        let Some(dir_ino) = self.resolve_path(&context.path)? else {
-            return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND));
-        };
+        let dir_ino = context.ino;
 
         self.core
             .rt_handle()
@@ -451,7 +439,7 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
             .and_then(|node| self.core.get_attr(node.parent));
 
         let mut cursor = 0u32;
-        let is_root = context.path.trim_start_matches(['\\', '/']).is_empty();
+        let is_root = dir_ino == Ino::ROOT;
 
         // WinFsp expects "." and ".." for non-root directories only.
         if !is_root {
@@ -549,7 +537,18 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
     ) -> winfsp::Result<u64> {
         let path = reparse::path_to_string(file_name);
         tracing::trace!(target: "winfsp", "GET_REPARSE_POINT_BY_NAME path={}", path);
-        self.reparse_data_for(&path, buffer)
+
+        let Some((ino, attr)) = self.attr_by_path(&path)? else {
+            return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND));
+        };
+        if attr.kind != FileKind::Symlink {
+            return Err(FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT));
+        }
+        let target = self
+            .core
+            .read_link(ino)
+            .ok_or(FspError::NTSTATUS(STATUS_IO_REPARSE_DATA_INVALID))?;
+        self.reparse_data_for(ino, &target, buffer)
     }
 
     fn get_reparse_point(
@@ -558,7 +557,18 @@ impl<L: BlobLoader + ?Sized + Send> winfsp::filesystem::FileSystemContext for Wi
         _file_name: &U16CStr,
         buffer: &mut [u8],
     ) -> winfsp::Result<u64> {
-        self.reparse_data_for(&context.path, buffer)
+        let attr = self
+            .core
+            .get_attr(context.ino)
+            .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+        if attr.kind != FileKind::Symlink {
+            return Err(FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT));
+        }
+        let target = self
+            .core
+            .read_link(context.ino)
+            .ok_or(FspError::NTSTATUS(STATUS_IO_REPARSE_DATA_INVALID))?;
+        self.reparse_data_for(context.ino, &target, buffer)
     }
 
     fn dispatcher_stopped(&self, _normally: bool) {
@@ -648,7 +658,7 @@ impl MapacheFS<dyn BlobLoader> {
             .flush_and_purge_on_cleanup(true);
         volume_params.filesystem_name("mapache");
 
-        let mut host = FileSystemHost::<_, CoarseGuard>::new(volume_params, context)
+        let mut host = FileSystemHost::<_, FineGuard>::new(volume_params, context)
             .map_err(|e| MapacheError::Fuse(format!("failed to create WinFsp host: {e}")))?;
 
         core.rt_handle().block_on(core.init_snapshot_tree());

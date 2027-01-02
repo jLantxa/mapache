@@ -267,12 +267,110 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
         self.stash.read().get_attr(current).map(|a| a.kind)
     }
 
+    /// Resolves a symlink target synchronously when the path stays within
+    /// already-loaded stash nodes. Returns `None` when loading a lazy directory
+    /// is required, so callers can fall back to the async walker.
+    #[cfg(any(unix, windows, test))]
+    fn resolve_symlink_target_sync(&self, ino: Ino, target: &str) -> Option<Option<String>> {
+        let (root, mut current, components, parent_components) =
+            self.symlink_target_components(ino, target)?;
+        let mut followed_links = 0usize;
+        let mut pending: VecDeque<String> = components;
+
+        while let Some(component) = pending.pop_front() {
+            match component.as_str() {
+                "." => {}
+                ".." => {
+                    let (parent, is_dir) = {
+                        let stash = self.stash.read();
+                        let node = stash.get_node(current)?;
+                        (
+                            node.parent,
+                            matches!(node.kind, NodeKind::Dir { .. } | NodeKind::LazyDir { .. }),
+                        )
+                    };
+                    if current == root || !is_dir {
+                        return Some(None);
+                    }
+                    current = parent;
+                }
+                _ => {
+                    let (child_kind, child_ino, child_target) = {
+                        let stash = self.stash.read();
+                        let node = stash.get_node(current)?;
+                        match &node.kind {
+                            NodeKind::Dir { .. } => {}
+                            NodeKind::LazyDir { .. } => return None,
+                            _ => return Some(None),
+                        }
+                        let Some(child) = stash.get_attr_by_name(current, &component) else {
+                            return Some(None);
+                        };
+                        let child_node = stash.get_node(child.ino)?;
+                        let child_target = match &child_node.kind {
+                            NodeKind::Symlink { target } => Some(target.clone()),
+                            _ => None,
+                        };
+                        (child.kind, child.ino, child_target)
+                    };
+
+                    let is_final = pending.is_empty();
+                    if child_kind == FileKind::Symlink && !is_final {
+                        followed_links += 1;
+                        if followed_links > 40 {
+                            return Some(None);
+                        }
+                        let Some(target) = child_target else {
+                            return Some(None);
+                        };
+                        let (link_root, start, mut target_components, _) =
+                            self.symlink_target_components(child_ino, &target)?;
+                        if link_root != root {
+                            return Some(None);
+                        }
+                        target_components.append(&mut pending);
+                        pending = target_components;
+                        current = start;
+                        continue;
+                    }
+
+                    if !pending.is_empty() && child_kind != FileKind::Directory {
+                        return Some(None);
+                    }
+                    current = child_ino;
+                }
+            }
+        }
+
+        if !is_absolute_symlink_target(target) {
+            return Some(Some(target.replace('\\', "/")));
+        }
+
+        let target_components = self.stash.read().path_components_from(root, current)?;
+        let common = parent_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = vec![".."; parent_components.len() - common];
+        relative.extend(target_components.iter().skip(common).map(String::as_str));
+        if relative.is_empty() {
+            Some(Some(".".to_string()))
+        } else {
+            Some(Some(relative.join("/")))
+        }
+    }
+
     #[cfg(any(unix, windows, test))]
     pub(crate) async fn resolve_symlink_target(
         &self,
         ino: Ino,
         target: &str,
     ) -> Result<Option<String>> {
+        if let Some(resolved) = self.resolve_symlink_target_sync(ino, target) {
+            return Ok(resolved);
+        }
+
         let Some((root, start, components, parent_components)) =
             self.symlink_target_components(ino, target)
         else {
@@ -304,7 +402,6 @@ impl<L: BlobLoader + ?Sized> MountCore<L> {
             Ok(Some(relative.join("/")))
         }
     }
-
     /// Resolves a symlink target and reports whether it points to a directory.
     ///
     /// This first tries a synchronous walk over already-loaded nodes, which

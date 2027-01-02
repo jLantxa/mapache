@@ -251,14 +251,21 @@ impl<L: BlobLoader + ?Sized + 'static> Filesystem for MapacheFS<L> {
             reply.error(Errno::EIO);
             return;
         }
+        let mut entries = Vec::new();
         self.core.read_dir(ino, offset, |attr, name, next_offset| {
-            reply.add(
+            entries.push((attr, name.to_string(), next_offset));
+            false
+        });
+        for (attr, name, next_offset) in entries {
+            if reply.add(
                 INodeNo(attr.ino.0),
                 next_offset,
                 to_file_type(attr.kind),
-                name,
-            )
-        });
+                &name,
+            ) {
+                break;
+            }
+        }
         reply.ok();
     }
 
